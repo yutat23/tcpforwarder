@@ -1,0 +1,92 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  macos:
+    name: Build macOS universal app
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Validate release tag
+        shell: bash
+        run: |
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Release tags must look like v1.2.3 or v1.2.3-beta.1" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: |
+          npm ci --prefix frontend
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+
+      - name: Run tests
+        run: go test -race ./...
+
+      - name: Set application version
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          node -e 'const fs = require("fs"); const version = process.argv[1]; const config = JSON.parse(fs.readFileSync("wails.json", "utf8")); config.info = { ...(config.info || {}), productVersion: version }; fs.writeFileSync("wails.json", JSON.stringify(config, null, 2) + "\n");' "${VERSION}"
+
+      - name: Build universal macOS app
+        run: wails build -platform darwin/universal -clean
+
+      - name: Verify and package app
+        id: package
+        shell: bash
+        run: |
+          EXECUTABLE="build/bin/tcpforwarder.app/Contents/MacOS/tcpforwarder"
+          ARCHITECTURES="$(lipo -archs "${EXECUTABLE}")"
+          [[ " ${ARCHITECTURES} " == *" arm64 "* ]]
+          [[ " ${ARCHITECTURES} " == *" x86_64 "* ]]
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          ARCHIVE="tcpforwarder-${VERSION}-macos-universal.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/bin/tcpforwarder.app "${ARCHIVE}"
+          shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256"
+          echo "archive=${ARCHIVE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        shell: bash
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "${ARCHIVE}" "${ARCHIVE}.sha256" --clobber
+          else
+            RELEASE_FLAGS=(--verify-tag --generate-notes --title "tcpforwarder ${GITHUB_REF_NAME}")
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              RELEASE_FLAGS+=(--prerelease)
+            fi
+            gh release create "${GITHUB_REF_NAME}" "${ARCHIVE}" "${ARCHIVE}.sha256" \
+              "${RELEASE_FLAGS[@]}"
+          fi

@@ -1,0 +1,983 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	goruntime "runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wailsapp/wails/v2/pkg/runtime"
+)
+
+type Rule struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Group      string `json:"group"`
+	ListenHost string `json:"listenHost"`
+	ListenPort int    `json:"listenPort"`
+	TargetHost string `json:"targetHost"`
+	TargetPort int    `json:"targetPort"`
+	Enabled    bool   `json:"enabled"`
+	Notes      string `json:"notes"`
+	CreatedAt  string `json:"createdAt"`
+	UpdatedAt  string `json:"updatedAt"`
+	Status     string `json:"status"`
+	Error      string `json:"error"`
+}
+
+type AppState struct {
+	Rules          []Rule `json:"rules"`
+	Logs           []Log  `json:"logs"`
+	OperationError string `json:"operationError,omitempty"`
+}
+
+type Log struct {
+	Time    string `json:"time"`
+	RuleID  string `json:"ruleId"`
+	Level   string `json:"level"`
+	Message string `json:"message"`
+}
+
+type AutoLaunchState struct {
+	Enabled   bool   `json:"enabled"`
+	Available bool   `json:"available"`
+	Message   string `json:"message"`
+}
+
+const launchAgentLabel = "com.yutat23.tcpforwarder"
+
+type listenerHandle struct {
+	listener net.Listener
+	done     chan struct{}
+}
+
+type connectionHandle struct {
+	incoming net.Conn
+	outgoing net.Conn
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+type App struct {
+	ctx        context.Context
+	configPath string
+
+	mu                     sync.Mutex
+	startMu                sync.Mutex
+	saveMu                 sync.Mutex
+	logSaveMu              sync.Mutex
+	logSaveTimer           *time.Timer
+	logSaveGeneration      uint64
+	configWriteBlocked     bool
+	configWriteBlockReason error
+	listen                 func(network, address string) (net.Listener, error)
+	dial                   func(ctx context.Context, network, address string) (net.Conn, error)
+	platform               string
+	executablePath         func() (string, error)
+	userHomeDir            func() (string, error)
+	rules                  map[string]Rule
+	listeners              map[string]*listenerHandle
+	connections            map[string]map[*connectionHandle]struct{}
+	logs                   []Log
+}
+
+func NewApp() *App {
+	return &App{
+		rules:          map[string]Rule{},
+		listeners:      map[string]*listenerHandle{},
+		connections:    map[string]map[*connectionHandle]struct{}{},
+		logs:           []Log{},
+		listen:         net.Listen,
+		dial:           (&net.Dialer{}).DialContext,
+		platform:       goruntime.GOOS,
+		executablePath: os.Executable,
+		userHomeDir:    os.UserHomeDir,
+	}
+}
+
+func (a *App) startup(ctx context.Context) {
+	a.ctx = ctx
+	a.configPath = defaultConfigPath()
+	if err := a.load(); err != nil {
+		a.handleConfigLoadError(err)
+	}
+	a.startEnabledRules()
+}
+
+func (a *App) domReady(ctx context.Context) {
+	a.initTray()
+}
+
+func (a *App) shutdown(ctx context.Context) {
+	a.destroyTray()
+	a.mu.Lock()
+	ids := make([]string, 0, len(a.listeners))
+	for id := range a.listeners {
+		ids = append(ids, id)
+	}
+	a.mu.Unlock()
+	for _, id := range ids {
+		_ = a.stopRule(id)
+	}
+	a.flushPendingLogSave()
+}
+
+func (a *App) GetState() AppState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return AppState{Rules: a.sortedRulesLocked(), Logs: append([]Log(nil), a.logs...)}
+}
+
+func (a *App) SaveRule(rule Rule) (AppState, error) {
+	now := time.Now().Format(time.RFC3339)
+	rule.Name = strings.TrimSpace(rule.Name)
+	rule.Group = strings.TrimSpace(rule.Group)
+	rule.ListenHost = normalizeHost(rule.ListenHost, "127.0.0.1")
+	rule.TargetHost = normalizeHost(rule.TargetHost, "")
+	rule.Notes = strings.TrimSpace(rule.Notes)
+
+	if rule.ID == "" {
+		rule.ID = newID()
+		rule.CreatedAt = now
+	}
+	if rule.CreatedAt == "" {
+		rule.CreatedAt = now
+	}
+	rule.UpdatedAt = now
+	rule.Status = "stopped"
+	rule.Error = ""
+
+	if err := validateRule(rule); err != nil {
+		return a.GetState(), err
+	}
+
+	a.mu.Lock()
+	_, isRunning := a.listeners[rule.ID]
+	previous, existed := a.rules[rule.ID]
+	forwardingChanged := !existed || !sameForwardingEndpoints(previous, rule)
+	if isRunning && rule.Enabled && !forwardingChanged {
+		rule.Status = previous.Status
+		rule.Error = previous.Error
+	}
+	a.rules[rule.ID] = rule
+	a.mu.Unlock()
+
+	if isRunning && (!rule.Enabled || forwardingChanged) {
+		_ = a.stopRule(rule.ID)
+	}
+	var startErr error
+	if rule.Enabled && (!isRunning || forwardingChanged) {
+		if err := a.startRule(rule.ID); err != nil {
+			startErr = err
+			a.setRuleError(rule.ID, err)
+		}
+	}
+	if err := a.save(); err != nil {
+		if startErr != nil {
+			return a.GetState(), fmt.Errorf("failed to start listener: %v; failed to save config: %w", startErr, err)
+		}
+		return a.GetState(), err
+	}
+	a.emitState()
+	state := a.GetState()
+	if startErr != nil {
+		state.OperationError = startErr.Error()
+	}
+	return state, nil
+}
+
+func (a *App) DeleteRule(id string) (AppState, error) {
+	if strings.TrimSpace(id) == "" {
+		return a.GetState(), errors.New("rule id is required")
+	}
+	a.mu.Lock()
+	_, exists := a.rules[id]
+	a.mu.Unlock()
+	if !exists {
+		return a.GetState(), errors.New("rule not found")
+	}
+	_ = a.stopRule(id)
+	a.mu.Lock()
+	delete(a.rules, id)
+	a.mu.Unlock()
+	if err := a.save(); err != nil {
+		return a.GetState(), err
+	}
+	a.appendLog(id, "info", "Rule deleted")
+	a.emitState()
+	return a.GetState(), nil
+}
+
+func (a *App) SetRuleEnabled(id string, enabled bool) (AppState, error) {
+	a.mu.Lock()
+	rule, ok := a.rules[id]
+	if !ok {
+		a.mu.Unlock()
+		return a.GetState(), errors.New("rule not found")
+	}
+	rule.Enabled = enabled
+	rule.UpdatedAt = time.Now().Format(time.RFC3339)
+	a.rules[id] = rule
+	a.mu.Unlock()
+
+	var err error
+	if enabled {
+		err = a.startRule(id)
+	} else {
+		err = a.stopRule(id)
+	}
+	if err != nil {
+		a.setRuleError(id, err)
+	}
+	if saveErr := a.save(); saveErr != nil {
+		return a.GetState(), saveErr
+	}
+	a.emitState()
+	return a.GetState(), err
+}
+
+func (a *App) setAllRulesEnabled(enabled bool) error {
+	now := time.Now().Format(time.RFC3339)
+	a.mu.Lock()
+	ids := make([]string, 0, len(a.rules))
+	for id, rule := range a.rules {
+		rule.Enabled = enabled
+		rule.UpdatedAt = now
+		a.rules[id] = rule
+		ids = append(ids, id)
+	}
+	a.mu.Unlock()
+
+	var operationErrors []string
+	for _, id := range ids {
+		var err error
+		if enabled {
+			err = a.startRule(id)
+		} else {
+			err = a.stopRule(id)
+		}
+		if err != nil {
+			a.setRuleError(id, err)
+			operationErrors = append(operationErrors, id+": "+err.Error())
+		}
+	}
+	if err := a.save(); err != nil {
+		operationErrors = append(operationErrors, "save: "+err.Error())
+	}
+	a.appendLog("", "info", map[bool]string{true: "Started all rules", false: "Stopped all rules"}[enabled])
+	a.emitState()
+	if len(operationErrors) > 0 {
+		return errors.New(strings.Join(operationErrors, "; "))
+	}
+	return nil
+}
+
+func (a *App) ExportConfig() (string, error) {
+	a.mu.Lock()
+	rules := a.sortedRulesLocked()
+	a.mu.Unlock()
+	data, err := json.MarshalIndent(struct {
+		Rules []Rule `json:"rules"`
+	}{Rules: rules}, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	path, err := runtime.SaveFileDialog(a.ctx, runtime.SaveDialogOptions{
+		DefaultFilename: "tcpforwarder-rules.json",
+		Title:           "Export tcpforwarder rules",
+		Filters: []runtime.FileFilter{{
+			DisplayName: "JSON",
+			Pattern:     "*.json",
+		}},
+	})
+	if err != nil || path == "" {
+		return path, err
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return "", err
+	}
+	a.appendLog("", "info", "Exported rules to "+path)
+	return path, nil
+}
+
+func (a *App) ImportConfig() (AppState, error) {
+	path, err := runtime.OpenFileDialog(a.ctx, runtime.OpenDialogOptions{
+		Title: "Import tcpforwarder rules",
+		Filters: []runtime.FileFilter{{
+			DisplayName: "JSON",
+			Pattern:     "*.json",
+		}},
+	})
+	if err != nil {
+		return a.GetState(), err
+	}
+	if path == "" {
+		return a.GetState(), errors.New("import cancelled")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return a.GetState(), err
+	}
+	var payload struct {
+		Rules []Rule `json:"rules"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return a.GetState(), err
+	}
+	if len(payload.Rules) == 0 {
+		return a.GetState(), errors.New("no rules found in selected file")
+	}
+
+	if err := prepareImportedRules(payload.Rules); err != nil {
+		return a.GetState(), err
+	}
+
+	a.mu.Lock()
+	ids := make([]string, 0, len(a.listeners))
+	for id := range a.listeners {
+		ids = append(ids, id)
+	}
+	a.mu.Unlock()
+	for _, id := range ids {
+		_ = a.stopRule(id)
+	}
+
+	a.mu.Lock()
+	a.rules = map[string]Rule{}
+	for _, rule := range payload.Rules {
+		rule.Status = "stopped"
+		rule.Error = ""
+		a.rules[rule.ID] = rule
+	}
+	a.mu.Unlock()
+	a.startEnabledRules()
+	if err := a.save(); err != nil {
+		return a.GetState(), err
+	}
+	a.appendLog("", "info", "Imported rules from "+path)
+	a.emitState()
+	return a.GetState(), nil
+}
+
+func (a *App) RevealConfig() error {
+	if err := os.MkdirAll(filepath.Dir(a.configPath), 0700); err != nil {
+		return err
+	}
+	runtime.BrowserOpenURL(a.ctx, (&url.URL{Scheme: "file", Path: filepath.Dir(a.configPath)}).String())
+	return nil
+}
+
+func (a *App) GetAutoLaunchState() AutoLaunchState {
+	path, err := a.launchAgentPath()
+	if err != nil {
+		return AutoLaunchState{Message: err.Error()}
+	}
+	executable, executableErr := a.packagedExecutablePath()
+	available := executableErr == nil
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		message := "Starts tcpforwarder in the background the next time you log in."
+		if executableErr != nil {
+			message = executableErr.Error()
+		}
+		return AutoLaunchState{Available: available, Message: message}
+	}
+	if err != nil {
+		return AutoLaunchState{Available: available, Message: "Failed to read login item: " + err.Error()}
+	}
+	if !isManagedLaunchAgent(data) {
+		return AutoLaunchState{Available: false, Message: "The login item file is not managed by tcpforwarder."}
+	}
+	enabled := available && bytes.Equal(data, launchAgentContents(executable))
+	message := "Starts tcpforwarder in the background the next time you log in."
+	if !enabled {
+		message = "The login item points to a different app location. Turn it on again to update it."
+	}
+	return AutoLaunchState{Enabled: enabled, Available: available, Message: message}
+}
+
+func (a *App) SetAutoLaunchEnabled(enabled bool) (AutoLaunchState, error) {
+	path, err := a.launchAgentPath()
+	if err != nil {
+		return a.GetAutoLaunchState(), err
+	}
+	if !enabled {
+		data, readErr := os.ReadFile(path)
+		if errors.Is(readErr, os.ErrNotExist) {
+			return a.GetAutoLaunchState(), nil
+		}
+		if readErr != nil {
+			return a.GetAutoLaunchState(), readErr
+		}
+		if !isManagedLaunchAgent(data) {
+			return a.GetAutoLaunchState(), errors.New("refusing to remove a login item not managed by tcpforwarder")
+		}
+		if err := os.Remove(path); err != nil {
+			return a.GetAutoLaunchState(), err
+		}
+		a.appendLog("", "info", "Disabled launch at login")
+		return a.GetAutoLaunchState(), nil
+	}
+
+	executable, err := a.packagedExecutablePath()
+	if err != nil {
+		return a.GetAutoLaunchState(), err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		return a.GetAutoLaunchState(), err
+	}
+	if err := writeFileAtomically(path, launchAgentContents(executable), 0644); err != nil {
+		return a.GetAutoLaunchState(), err
+	}
+	a.appendLog("", "info", "Enabled launch at login")
+	return a.GetAutoLaunchState(), nil
+}
+
+func (a *App) launchAgentPath() (string, error) {
+	if a.platform != "darwin" {
+		return "", errors.New("launch at login is available only on macOS")
+	}
+	home, err := a.userHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, "Library", "LaunchAgents", launchAgentLabel+".plist"), nil
+}
+
+func (a *App) packagedExecutablePath() (string, error) {
+	if a.platform != "darwin" {
+		return "", errors.New("launch at login is available only on macOS")
+	}
+	executable, err := a.executablePath()
+	if err != nil {
+		return "", err
+	}
+	if resolved, resolveErr := filepath.EvalSymlinks(executable); resolveErr == nil {
+		executable = resolved
+	}
+	executable = filepath.Clean(executable)
+	marker := ".app" + string(filepath.Separator) + "Contents" + string(filepath.Separator) + "MacOS" + string(filepath.Separator)
+	markerIndex := strings.LastIndex(executable, marker)
+	if markerIndex < 1 || strings.Contains(executable[markerIndex+len(marker):], string(filepath.Separator)) {
+		return "", errors.New("launch at login can be enabled from the packaged tcpforwarder.app")
+	}
+	return executable, nil
+}
+
+func launchAgentContents(executable string) []byte {
+	var escaped bytes.Buffer
+	_ = xml.EscapeText(&escaped, []byte(executable))
+	return []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>` + launchAgentLabel + `</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>` + escaped.String() + `</string>
+    <string>--autostart</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+</dict>
+</plist>
+`)
+}
+
+func isManagedLaunchAgent(data []byte) bool {
+	return bytes.Contains(data, []byte("<string>"+launchAgentLabel+"</string>"))
+}
+
+func (a *App) startEnabledRules() {
+	a.mu.Lock()
+	ids := make([]string, 0, len(a.rules))
+	for id, rule := range a.rules {
+		if rule.Enabled {
+			ids = append(ids, id)
+		}
+	}
+	a.mu.Unlock()
+	for _, id := range ids {
+		if err := a.startRule(id); err != nil {
+			a.setRuleError(id, err)
+		}
+	}
+}
+
+func (a *App) startRule(id string) error {
+	a.startMu.Lock()
+	defer a.startMu.Unlock()
+
+	for {
+		a.mu.Lock()
+		if _, ok := a.listeners[id]; ok {
+			a.mu.Unlock()
+			return nil
+		}
+		rule, ok := a.rules[id]
+		a.mu.Unlock()
+		if !ok {
+			return errors.New("rule not found")
+		}
+		if !rule.Enabled {
+			return nil
+		}
+		if err := validateRule(rule); err != nil {
+			return err
+		}
+
+		addr := net.JoinHostPort(rule.ListenHost, strconv.Itoa(rule.ListenPort))
+		ln, err := a.listen("tcp", addr)
+		if err != nil {
+			return err
+		}
+		handle := &listenerHandle{listener: ln, done: make(chan struct{})}
+
+		a.mu.Lock()
+		latest, exists := a.rules[id]
+		if !exists || !latest.Enabled {
+			a.mu.Unlock()
+			_ = ln.Close()
+			if !exists {
+				return errors.New("rule not found")
+			}
+			return nil
+		}
+		if !sameForwardingEndpoints(rule, latest) {
+			a.mu.Unlock()
+			_ = ln.Close()
+			continue
+		}
+		if _, exists := a.listeners[id]; exists {
+			a.mu.Unlock()
+			_ = ln.Close()
+			return nil
+		}
+		latest.Status = "running"
+		latest.Error = ""
+		a.rules[id] = latest
+		a.listeners[id] = handle
+		a.mu.Unlock()
+		a.appendLog(id, "info", "Listening on "+addr+" -> "+net.JoinHostPort(latest.TargetHost, strconv.Itoa(latest.TargetPort)))
+
+		go a.acceptLoop(id, handle)
+		return nil
+	}
+}
+
+func (a *App) stopRule(id string) error {
+	a.mu.Lock()
+	handle, ok := a.listeners[id]
+	if ok {
+		delete(a.listeners, id)
+	}
+	connections := make([]*connectionHandle, 0, len(a.connections[id]))
+	for connection := range a.connections[id] {
+		connections = append(connections, connection)
+	}
+	delete(a.connections, id)
+	rule, hasRule := a.rules[id]
+	if hasRule {
+		rule.Status = "stopped"
+		rule.Error = ""
+		a.rules[id] = rule
+	}
+	a.mu.Unlock()
+	for _, connection := range connections {
+		connection.cancel()
+		_ = connection.incoming.Close()
+		if connection.outgoing != nil {
+			_ = connection.outgoing.Close()
+		}
+	}
+	if ok {
+		_ = handle.listener.Close()
+		<-handle.done
+	}
+	for _, connection := range connections {
+		<-connection.done
+	}
+	if ok {
+		a.appendLog(id, "info", "Stopped listener")
+	}
+	return nil
+}
+
+func (a *App) acceptLoop(ruleID string, handle *listenerHandle) {
+	defer close(handle.done)
+	for {
+		conn, err := handle.listener.Accept()
+		if err != nil {
+			return
+		}
+		go a.forward(ruleID, handle, conn)
+	}
+}
+
+func (a *App) forward(ruleID string, listener *listenerHandle, incoming net.Conn) {
+	defer incoming.Close()
+	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	connection := &connectionHandle{incoming: incoming, cancel: cancel, done: make(chan struct{})}
+
+	a.mu.Lock()
+	rule, ok := a.rules[ruleID]
+	dial := a.dial
+	if ok && a.listeners[ruleID] == listener {
+		if a.connections[ruleID] == nil {
+			a.connections[ruleID] = map[*connectionHandle]struct{}{}
+		}
+		a.connections[ruleID][connection] = struct{}{}
+	} else {
+		ok = false
+	}
+	a.mu.Unlock()
+	if !ok {
+		cancel()
+		return
+	}
+	defer func() {
+		cancel()
+		a.mu.Lock()
+		delete(a.connections[ruleID], connection)
+		if len(a.connections[ruleID]) == 0 {
+			delete(a.connections, ruleID)
+		}
+		a.mu.Unlock()
+		close(connection.done)
+	}()
+
+	targetAddr := net.JoinHostPort(rule.TargetHost, strconv.Itoa(rule.TargetPort))
+	outgoing, err := dial(dialCtx, "tcp", targetAddr)
+	if err != nil {
+		if dialCtx.Err() == nil {
+			a.appendLog(ruleID, "error", "Dial failed: "+err.Error())
+		}
+		return
+	}
+	defer outgoing.Close()
+
+	a.mu.Lock()
+	if a.listeners[ruleID] != listener {
+		a.mu.Unlock()
+		return
+	}
+	connection.outgoing = outgoing
+	a.mu.Unlock()
+
+	a.appendLog(ruleID, "info", "Connected "+incoming.RemoteAddr().String()+" -> "+targetAddr)
+	errc := make(chan error, 2)
+	go proxyCopy(errc, outgoing, incoming)
+	go proxyCopy(errc, incoming, outgoing)
+	<-errc
+	<-errc
+}
+
+func proxyCopy(errc chan<- error, dst net.Conn, src net.Conn) {
+	_, err := io.Copy(dst, src)
+	if err != nil {
+		_ = dst.Close()
+		_ = src.Close()
+	} else if tcp, ok := dst.(*net.TCPConn); ok {
+		_ = tcp.CloseWrite()
+	} else {
+		_ = dst.Close()
+	}
+	errc <- err
+}
+
+func (a *App) load() error {
+	data, err := os.ReadFile(a.configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var payload struct {
+		Rules []Rule `json:"rules"`
+		Logs  []Log  `json:"logs"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	if err := prepareImportedRules(payload.Rules); err != nil {
+		return fmt.Errorf("invalid config: %w", err)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, rule := range payload.Rules {
+		rule.Status = "stopped"
+		rule.Error = ""
+		a.rules[rule.ID] = rule
+	}
+	if len(payload.Logs) > 0 {
+		if len(payload.Logs) > 200 {
+			payload.Logs = payload.Logs[len(payload.Logs)-200:]
+		}
+		a.logs = payload.Logs
+	}
+	return nil
+}
+
+func (a *App) handleConfigLoadError(loadErr error) {
+	backupPath := a.configPath + ".corrupt-" + time.Now().Format("20060102T150405.000000000")
+	if err := os.Rename(a.configPath, backupPath); err != nil {
+		a.mu.Lock()
+		a.configWriteBlocked = true
+		a.configWriteBlockReason = fmt.Errorf("failed to preserve unreadable config: %w", err)
+		a.mu.Unlock()
+		a.appendLogWithoutSave("", "error", "Failed to load config: "+loadErr.Error()+"; writes disabled because the original file could not be preserved: "+err.Error())
+		return
+	}
+	a.appendLogWithoutSave("", "error", "Failed to load config: "+loadErr.Error()+"; original preserved at "+backupPath)
+}
+
+func (a *App) save() error {
+	a.cancelPendingLogSave()
+	a.saveMu.Lock()
+	defer a.saveMu.Unlock()
+
+	a.mu.Lock()
+	if a.configWriteBlocked {
+		err := a.configWriteBlockReason
+		a.mu.Unlock()
+		return err
+	}
+	payload := struct {
+		Rules []Rule `json:"rules"`
+		Logs  []Log  `json:"logs"`
+	}{
+		Rules: a.sortedRulesLocked(),
+		Logs:  append([]Log(nil), a.logs...),
+	}
+	a.mu.Unlock()
+
+	dir := filepath.Dir(a.configPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomically(a.configPath, data, 0600)
+}
+
+func writeFileAtomically(path string, data []byte, mode os.FileMode) error {
+	temp, err := os.CreateTemp(filepath.Dir(path), ".tcpforwarder-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempPath := temp.Name()
+	defer os.Remove(tempPath)
+	if err := temp.Chmod(mode); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if _, err := temp.Write(data); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempPath, path)
+}
+
+func (a *App) setRuleError(id string, err error) {
+	a.mu.Lock()
+	rule, ok := a.rules[id]
+	if ok {
+		rule.Status = "error"
+		rule.Error = err.Error()
+		a.rules[id] = rule
+	}
+	a.mu.Unlock()
+	a.appendLog(id, "error", err.Error())
+}
+
+func (a *App) appendLog(ruleID, level, message string) {
+	a.addLog(ruleID, level, message)
+	a.emitState()
+	a.scheduleLogSave()
+}
+
+func (a *App) appendLogWithoutSave(ruleID, level, message string) {
+	a.addLog(ruleID, level, message)
+	a.emitState()
+}
+
+func (a *App) addLog(ruleID, level, message string) {
+	a.mu.Lock()
+	a.logs = append(a.logs, Log{
+		Time:    time.Now().Format(time.RFC3339),
+		RuleID:  ruleID,
+		Level:   level,
+		Message: message,
+	})
+	if len(a.logs) > 200 {
+		a.logs = a.logs[len(a.logs)-200:]
+	}
+	a.mu.Unlock()
+}
+
+func (a *App) scheduleLogSave() {
+	a.logSaveMu.Lock()
+	a.logSaveGeneration++
+	generation := a.logSaveGeneration
+	if a.logSaveTimer != nil {
+		a.logSaveTimer.Stop()
+	}
+	a.logSaveTimer = time.AfterFunc(time.Second, func() {
+		a.logSaveMu.Lock()
+		if generation != a.logSaveGeneration {
+			a.logSaveMu.Unlock()
+			return
+		}
+		a.logSaveTimer = nil
+		a.logSaveMu.Unlock()
+		a.persistPendingLogs()
+	})
+	a.logSaveMu.Unlock()
+}
+
+func (a *App) cancelPendingLogSave() bool {
+	a.logSaveMu.Lock()
+	defer a.logSaveMu.Unlock()
+	a.logSaveGeneration++
+	if a.logSaveTimer == nil {
+		return false
+	}
+	a.logSaveTimer.Stop()
+	a.logSaveTimer = nil
+	return true
+}
+
+func (a *App) flushPendingLogSave() {
+	if a.cancelPendingLogSave() {
+		a.persistPendingLogs()
+	}
+}
+
+func (a *App) persistPendingLogs() {
+	if err := a.save(); err != nil {
+		a.addLog("", "error", "Failed to save activity log: "+err.Error())
+		a.emitState()
+	}
+}
+
+func (a *App) emitState() {
+	a.updateTray()
+	if a.ctx == nil {
+		return
+	}
+	runtime.EventsEmit(a.ctx, "state:update", a.GetState())
+}
+
+func (a *App) sortedRulesLocked() []Rule {
+	rules := make([]Rule, 0, len(a.rules))
+	for _, rule := range a.rules {
+		rules = append(rules, rule)
+	}
+	sort.Slice(rules, func(i, j int) bool {
+		if rules[i].Group != rules[j].Group {
+			return rules[i].Group < rules[j].Group
+		}
+		return rules[i].Name < rules[j].Name
+	})
+	return rules
+}
+
+func validateRule(rule Rule) error {
+	if strings.TrimSpace(rule.Name) == "" {
+		return errors.New("name is required")
+	}
+	if strings.TrimSpace(rule.TargetHost) == "" {
+		return errors.New("target host is required")
+	}
+	if rule.ListenPort < 1 || rule.ListenPort > 65535 {
+		return errors.New("listen port must be between 1 and 65535")
+	}
+	if rule.TargetPort < 1 || rule.TargetPort > 65535 {
+		return errors.New("target port must be between 1 and 65535")
+	}
+	return nil
+}
+
+func sameForwardingEndpoints(left, right Rule) bool {
+	return left.ListenHost == right.ListenHost &&
+		left.ListenPort == right.ListenPort &&
+		left.TargetHost == right.TargetHost &&
+		left.TargetPort == right.TargetPort
+}
+
+func prepareImportedRules(rules []Rule) error {
+	seen := make(map[string]struct{}, len(rules))
+	for i := range rules {
+		rule := &rules[i]
+		rule.Name = strings.TrimSpace(rule.Name)
+		rule.Group = strings.TrimSpace(rule.Group)
+		rule.ListenHost = normalizeHost(rule.ListenHost, "127.0.0.1")
+		rule.TargetHost = normalizeHost(rule.TargetHost, "")
+		rule.Notes = strings.TrimSpace(rule.Notes)
+		if rule.ID == "" {
+			rule.ID = newID()
+		}
+		if _, exists := seen[rule.ID]; exists {
+			return fmt.Errorf("duplicate rule id: %s", rule.ID)
+		}
+		seen[rule.ID] = struct{}{}
+		if err := validateRule(*rule); err != nil {
+			return fmt.Errorf("%s: %w", rule.Name, err)
+		}
+	}
+	return nil
+}
+
+func normalizeHost(value string, fallback string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+func defaultConfigPath() string {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		base = "."
+	}
+	return filepath.Join(base, "tcpforwarder", "config.json")
+}
+
+func newID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
+	return hex.EncodeToString(b[:])
+}

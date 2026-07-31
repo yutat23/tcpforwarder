@@ -1,0 +1,97 @@
+@font-face {
+  font-family: "Nunito";
+  font-style: normal;
+  font-weight: 400;
+  src: local(""), url("assets/fonts/nunito-v16-latin-regular.woff2") format("woff2");
+}
+
+:root {
+  color-scheme: light dark;
+  --canvas: #eef1f5;
+  --shell-layer-start: rgba(255, 255, 255, 0.92);
+  --shell-layer-end: rgba(238, 241, 245, 0.78);
+  --text-strong: #17202d;
+  --text: #344256;
+  --muted: #657184;
+  --disabled: #9aa4b2;
+  --surface: #ffffff;
+  --surface-panel: rgba(255, 255, 255, 0.9);
+  --surface-control: rgba(255, 255, 255, 0.84);
+  --surface-summary: rgba(255, 255, 255, 0.78);
+  --surface-soft: #f8fafc;
+  --surface-hover: #f7f9fb;
+  --border: #d4dae4;
+  --border-soft: #dbe1ea;
+  --divider: #e2e7ee;
+  --empty-border: #cdd5df;
+  --shadow: rgba(31, 42, 55, 0.07);
+  --primary: #16635b;
+  --primary-hover: #0e544d;
+  --focus: #1c756b;
+  --focus-ring: rgba(28, 117, 107, 0.14);
+  --running: #178f63;
+  --error: #b83232;
+  --error-dot: #c24141;
+  --danger: #9f2d2d;
+  --switch-off: #b8c0ce;
+  font-family: "Nunito", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  color: var(--text-strong);
+  background: var(--canvas);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #10161e;
+    --shell-layer-start: rgba(24, 33, 44, 0.96);
+    --shell-layer-end: rgba(14, 20, 28, 0.9);
+    --text-strong: #eef3f9;
+    --text: #c8d2df;
+    --muted: #9ba8ba;
+    --disabled: #697688;
+    --surface: #1b2531;
+    --surface-panel: rgba(27, 37, 49, 0.94);
+    --surface-control: rgba(31, 42, 55, 0.94);
+    --surface-summary: rgba(29, 39, 52, 0.9);
+    --surface-soft: #202b38;
+    --surface-hover: #263442;
+    --border: #405064;
+    --border-soft: #354457;
+    --divider: #344255;
+    --empty-border: #46566a;
+    --shadow: rgba(0, 0, 0, 0.28);
+    --primary: #23877c;
+    --primary-hover: #2f9b8f;
+    --focus: #42b7a8;
+    --focus-ring: rgba(66, 183, 168, 0.22);
+    --running: #45c58d;
+    --error: #ff8585;
+    --error-dot: #f06f6f;
+    --danger: #ff9a9a;
+    --switch-off: #657184;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  min-height: 100vh;
+  margin: 0;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+button {
+  cursor: pointer;
+}
