@@ -10,6 +10,8 @@ export function GetAutoLaunchState():Promise<main.AutoLaunchState>;
 
 export function GetState():Promise<main.AppState>;
 
+export function GetVersion():Promise<string>;
+
 export function ImportConfig():Promise<main.AppState>;
 
 export function RevealConfig():Promise<void>;

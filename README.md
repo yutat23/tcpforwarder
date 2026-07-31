@@ -40,21 +40,23 @@ The **Launch at login** setting is available from the packaged `.app`. It create
 hidden; opening tcpforwarder again shows the existing window instead of starting
 a second forwarding process.
 
-While tcpforwarder is running, the `⇄` item in the macOS menu bar shows the
+While tcpforwarder is running, the pixel pipe icon in the macOS menu bar shows the
 running/error counts. Closing the main window keeps forwarding active. Use
 **Quit tcpforwarder** from the menu bar when you want to stop the application.
 
 ## Release
 
-Pushing a semantic-version tag builds an Intel/Apple Silicon universal app and
+The release version is stored in `VERSION` and is also shown beside the app name
+in the UI. Pushing the matching semantic-version tag builds an Intel/Apple
+Silicon universal app and
 attaches both the ZIP archive and its SHA-256 checksum to a GitHub Release:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
-The release archive is named `tcpforwarder-1.0.0-macos-universal.zip`. The app is
+The release archive is named `tcpforwarder-0.1.0-macos-universal.zip`. The app is
 ad-hoc signed by Wails; Apple Developer ID signing and notarization are not part
 of this workflow.
 

@@ -41,6 +41,12 @@ jobs:
             echo "Release tags must look like v1.2.3 or v1.2.3-beta.1" >&2
             exit 1
           fi
+          VERSION="${GITHUB_REF_NAME#v}"
+          EXPECTED_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [[ "${VERSION}" != "${EXPECTED_VERSION}" ]]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match VERSION (${EXPECTED_VERSION})" >&2
+            exit 1
+          fi
 
       - name: Install dependencies
         run: |

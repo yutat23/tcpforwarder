@@ -18,6 +18,10 @@ export function GetState() {
   return window['go']['main']['App']['GetState']();
 }
 
+export function GetVersion() {
+  return window['go']['main']['App']['GetVersion']();
+}
+
 export function ImportConfig() {
   return window['go']['main']['App']['ImportConfig']();
 }

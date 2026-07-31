@@ -9,5 +9,10 @@
   "author": {
     "name": "yutat23",
     "email": "45997563+yutat23@users.noreply.github.com"
+  },
+  "info": {
+    "productName": "tcpforwarder",
+    "productVersion": "0.1.0",
+    "comments": "A compact TCP port forwarding utility for macOS"
   }
 }

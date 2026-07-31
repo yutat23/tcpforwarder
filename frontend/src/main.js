@@ -6,6 +6,7 @@ import {
   ExportConfig,
   GetAutoLaunchState,
   GetState,
+  GetVersion,
   ImportConfig,
   RevealConfig,
   SaveRule,
@@ -41,7 +42,10 @@ document.querySelector('#app').innerHTML = `
     <header class="topbar">
       <div>
         <p class="eyebrow">macOS TCP port forwarding</p>
-        <h1>tcpforwarder</h1>
+        <div class="app-title">
+          <h1>tcpforwarder</h1>
+          <span class="version" id="appVersion" aria-label="Application version">v...</span>
+        </div>
       </div>
       <div class="top-actions">
         <label class="scale-control" title="Display scale (⌘/Ctrl +, -, 0)">
@@ -151,6 +155,7 @@ const els = {
   autoLaunch: document.querySelector('#autoLaunch'),
   autoLaunchLabel: document.querySelector('#autoLaunchLabel'),
   uiScale: document.querySelector('#uiScale'),
+  appVersion: document.querySelector('#appVersion'),
 };
 
 els.uiScale.value = String(uiScale);
@@ -442,6 +447,13 @@ GetAutoLaunchState().then((next) => {
 }).catch((error) => {
   autoLaunchState = { enabled: false, available: false, message: String(error) };
   renderAutoLaunch();
+});
+
+GetVersion().then((version) => {
+  els.appVersion.textContent = `v${version}`;
+  els.appVersion.title = `tcpforwarder ${version}`;
+}).catch(() => {
+  els.appVersion.textContent = '';
 });
 
 GetState().then((next) => {

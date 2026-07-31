@@ -392,6 +392,12 @@ func TestSetAllRulesEnabledStartsAndStopsEveryRule(t *testing.T) {
 	app.flushPendingLogSave()
 }
 
+func TestApplicationVersion(t *testing.T) {
+	if got := applicationVersion(); got != "0.1.0" {
+		t.Fatalf("applicationVersion() = %q, want %q", got, "0.1.0")
+	}
+}
+
 func TestForwardAllowsResponseAfterClientCloseWrite(t *testing.T) {
 	target, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
