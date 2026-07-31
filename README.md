@@ -15,6 +15,16 @@ started, stopped, saved, imported, and exported from a Wails UI.
 - Control the running app from the macOS menu bar, including showing the window, starting or stopping all rules, and quitting.
 - Build a self-signed macOS `.app` bundle.
 
+## Download
+
+Download the latest macOS Universal release from
+[GitHub Releases](https://github.com/yutat23/tcpforwarder/releases/latest).
+The same app runs on both Apple Silicon and Intel Macs.
+
+Unzip the archive and move `tcpforwarder.app` to the **Applications** folder.
+The app is ad-hoc signed but is not signed with an Apple Developer ID or
+notarized by Apple.
+
 ## Development
 
 ```bash
@@ -44,21 +54,8 @@ While tcpforwarder is running, the pixel pipe icon in the macOS menu bar shows t
 running/error counts. Closing the main window keeps forwarding active. Use
 **Quit tcpforwarder** from the menu bar when you want to stop the application.
 
-## Release
-
-The release version is stored in `VERSION` and is also shown beside the app name
-in the UI. Pushing the matching semantic-version tag builds an Intel/Apple
-Silicon universal app and
-attaches both the ZIP archive and its SHA-256 checksum to a GitHub Release:
-
-```bash
-git tag v0.1.0
-git push origin v0.1.0
-```
-
-The release archive is named `tcpforwarder-0.1.0-macos-universal.zip`. The app is
-ad-hoc signed by Wails; Apple Developer ID signing and notarization are not part
-of this workflow.
+Maintainer release instructions are documented in
+[docs/RELEASING.md](docs/RELEASING.md).
 
 Ports below 1024 usually require elevated privileges on macOS. If a rule cannot
 bind its listen address, the rule status changes to `error` and the activity log
