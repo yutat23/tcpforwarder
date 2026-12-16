@@ -279,26 +279,92 @@ textarea:focus {
   padding-right: 4px;
 }
 
-.rule-row {
+.rule-group {
   display: grid;
-  grid-template-columns: 10px minmax(0, 1fr) auto;
-  gap: 8px;
-  width: 100%;
-  min-height: 52px;
-  padding: 7px;
-  text-align: left;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rule-group + .rule-group {
+  margin-top: 6px;
+}
+
+.group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 2px;
+}
+
+h3 {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.group-count {
+  flex: 1;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.group-head button {
+  min-height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.rule-row {
+  display: flex;
+  align-items: center;
   border-radius: 8px;
   background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.rule-row:hover {
+  background: var(--surface-hover);
 }
 
 .rule-row.active {
   box-shadow: inset 0 0 0 2px var(--focus);
 }
 
+.rule-row .switch {
+  flex: none;
+  padding: 8px;
+  cursor: pointer;
+}
+
+.rule-select {
+  display: grid;
+  flex: 1;
+  grid-template-columns: 8px minmax(0, 1fr);
+  gap: 8px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 6px 0 6px 8px;
+  text-align: left;
+  background: none;
+  box-shadow: none;
+}
+
+.rule-select:hover {
+  background: none;
+}
+
+button.rule-select:focus-visible {
+  outline-offset: -2px;
+}
+
 .status-dot {
   width: 8px;
   height: 8px;
-  margin-top: 4px;
+  margin-top: 5px;
   border-radius: 50%;
   background: var(--disabled);
 }
@@ -315,6 +381,12 @@ textarea:focus {
   min-width: 0;
 }
 
+.rule-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
 .rule-main strong,
 .rule-main small {
   display: block;
@@ -327,19 +399,19 @@ textarea:focus {
   font-size: 13px;
 }
 
-.rule-main small,
-.route {
+.rule-main small {
   color: var(--muted);
   font-size: 11px;
 }
 
-.connections {
+.rule-state {
+  flex: none;
   color: var(--running);
+  font-size: 11px;
 }
 
-.route {
-  text-align: right;
-  line-height: 1.35;
+.rule-state.error {
+  color: var(--error);
 }
 
 .form-grid {
@@ -398,6 +470,7 @@ textarea {
 }
 
 .switch {
+  position: relative;
   display: inline-flex;
   align-items: center;
 }
@@ -427,6 +500,22 @@ textarea {
   border-radius: 50%;
   background: #ffffff;
   transition: transform 140ms ease;
+}
+
+.switch.small span {
+  width: 32px;
+  height: 18px;
+}
+
+.switch.small span::after {
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+}
+
+.switch.small input:checked + span::after {
+  transform: translateX(14px);
 }
 
 .switch input:checked + span {

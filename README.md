@@ -8,7 +8,7 @@ started, stopped, saved, imported, and exported from a Wails UI.
 ## Features
 
 - Add, edit, delete, search, and group forwarding rules.
-- Start or stop each rule from the UI.
+- Start or stop each rule, or all rules in a group, from the rule list.
 - Persist rules and recent activity to `~/Library/Application Support/tcpforwarder/config.json`.
 - See the number of established connections for each rule.
 - Filter recent activity by rule or errors. Recent errors are kept even when many connections are logged.

@@ -395,6 +395,47 @@ func TestSetAllRulesEnabledStartsAndStopsEveryRule(t *testing.T) {
 	app.flushPendingLogSave()
 }
 
+func TestSetRulesEnabledChangesOnlyGivenRules(t *testing.T) {
+	app := NewApp()
+	app.configPath = filepath.Join(t.TempDir(), "config.json")
+	app.listen = func(network, address string) (net.Listener, error) {
+		if strings.HasSuffix(address, ":8003") {
+			return nil, errors.New("address already in use")
+		}
+		return net.Listen(network, "127.0.0.1:0")
+	}
+	for index, id := range []string{"first", "second", "third"} {
+		app.rules[id] = Rule{ID: id, Name: id, ListenHost: "127.0.0.1", ListenPort: 8001 + index, TargetHost: "127.0.0.1", TargetPort: 80, Status: "stopped"}
+	}
+	statuses := func(state AppState) string {
+		var result []string
+		for _, rule := range state.Rules {
+			result = append(result, rule.ID+"="+rule.Status)
+		}
+		return strings.Join(result, " ")
+	}
+
+	state, err := app.SetRulesEnabled([]string{"first", "third", "missing"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := statuses(state), "first=running second=stopped third=error"; got != want {
+		t.Fatalf("statuses = %q, want %q", got, want)
+	}
+	if want := "third: address already in use"; state.OperationError != want {
+		t.Fatalf("OperationError = %q, want %q", state.OperationError, want)
+	}
+
+	state, err = app.SetRulesEnabled([]string{"first", "third"}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := statuses(state), "first=stopped second=stopped third=stopped"; got != want {
+		t.Fatalf("statuses = %q, want %q", got, want)
+	}
+	app.flushPendingLogSave()
+}
+
 func TestApplicationVersion(t *testing.T) {
 	if got := applicationVersion(); got != "0.1.0" {
 		t.Fatalf("applicationVersion() = %q, want %q", got, "0.1.0")

@@ -45,3 +45,7 @@ export function SetAutoLaunchEnabled(arg1) {
 export function SetRuleEnabled(arg1, arg2) {
   return window['go']['main']['App']['SetRuleEnabled'](arg1, arg2);
 }
+
+export function SetRulesEnabled(arg1, arg2) {
+  return window['go']['main']['App']['SetRulesEnabled'](arg1, arg2);
+}

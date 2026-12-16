@@ -23,3 +23,5 @@ export function SaveRule(arg1:main.Rule):Promise<main.AppState>;
 export function SetAutoLaunchEnabled(arg1:boolean):Promise<main.AutoLaunchState>;
 
 export function SetRuleEnabled(arg1:string,arg2:boolean):Promise<main.AppState>;
+
+export function SetRulesEnabled(arg1:Array<string>,arg2:boolean):Promise<main.AppState>;

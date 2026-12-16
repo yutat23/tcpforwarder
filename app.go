@@ -301,40 +301,69 @@ func (a *App) SetRuleEnabled(id string, enabled bool) (AppState, error) {
 	return state, nil
 }
 
+// SetRulesEnabled starts or stops several rules at once. IDs that no longer
+// exist are ignored.
+func (a *App) SetRulesEnabled(ids []string, enabled bool) (AppState, error) {
+	failures, err := a.setRulesEnabled(ids, enabled)
+	a.emitState()
+	state := a.GetState()
+	state.OperationError = strings.Join(failures, "; ")
+	return state, err
+}
+
 func (a *App) setAllRulesEnabled(enabled bool) error {
-	now := time.Now().Format(time.RFC3339)
 	a.mu.Lock()
 	rules := a.sortedRulesLocked()
-	for _, rule := range rules {
-		rule.Enabled = enabled
-		rule.UpdatedAt = now
-		a.rules[rule.ID] = rule
-	}
 	a.mu.Unlock()
-
-	var operationErrors []string
+	ids := make([]string, 0, len(rules))
 	for _, rule := range rules {
-		var err error
-		if enabled {
-			err = a.startRule(rule.ID)
-		} else {
-			err = a.stopRule(rule.ID)
-		}
-		if err != nil {
-			a.setRuleError(rule.ID, err)
-			operationErrors = append(operationErrors, rule.Name+": "+err.Error())
-		}
+		ids = append(ids, rule.ID)
 	}
-	if err := a.save(); err != nil {
-		operationErrors = append(operationErrors, "save: "+err.Error())
+
+	failures, err := a.setRulesEnabled(ids, enabled)
+	if err != nil {
+		failures = append(failures, "save: "+err.Error())
 	}
-	if len(operationErrors) > 0 {
+	if len(failures) > 0 {
 		a.emitState()
-		return errors.New(strings.Join(operationErrors, "; "))
+		return errors.New(strings.Join(failures, "; "))
 	}
 	a.appendLog("", "info", map[bool]string{true: "Started all rules", false: "Stopped all rules"}[enabled])
 	a.emitState()
 	return nil
+}
+
+// setRulesEnabled returns the rules that could not be started or stopped, and
+// an error if the result could not be saved.
+func (a *App) setRulesEnabled(ids []string, enabled bool) (failures []string, err error) {
+	now := time.Now().Format(time.RFC3339)
+	a.mu.Lock()
+	rules := make([]Rule, 0, len(ids))
+	for _, id := range ids {
+		rule, ok := a.rules[id]
+		if !ok {
+			continue
+		}
+		rule.Enabled = enabled
+		rule.UpdatedAt = now
+		a.rules[id] = rule
+		rules = append(rules, rule)
+	}
+	a.mu.Unlock()
+
+	for _, rule := range rules {
+		var operationErr error
+		if enabled {
+			operationErr = a.startRule(rule.ID)
+		} else {
+			operationErr = a.stopRule(rule.ID)
+		}
+		if operationErr != nil {
+			a.setRuleError(rule.ID, operationErr)
+			failures = append(failures, rule.Name+": "+operationErr.Error())
+		}
+	}
+	return failures, a.save()
 }
 
 func (a *App) ExportConfig() (string, error) {

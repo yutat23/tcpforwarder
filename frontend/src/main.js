@@ -13,6 +13,7 @@ import {
   SaveRule,
   SetAutoLaunchEnabled,
   SetRuleEnabled,
+  SetRulesEnabled,
 } from '../wailsjs/go/main/App';
 import { EventsOn } from '../wailsjs/runtime/runtime';
 
@@ -214,9 +215,21 @@ async function confirmDiscard() {
   return Confirm('Discard unsaved changes?', `Your edits to "${form.name || 'New Rule'}" have not been saved.`, 'Discard');
 }
 
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+const groupOf = (rule) => rule.group || 'Default';
+
+function compareRules(left, right) {
+  return collator.compare(groupOf(left), groupOf(right))
+    // Keep groups that differ only in case apart.
+    || (groupOf(left) < groupOf(right) ? -1 : Number(groupOf(left) > groupOf(right)))
+    || collator.compare(left.name, right.name)
+    || (left.id < right.id ? -1 : 1);
+}
+
 function applyState(next) {
   state = {
-    rules: next?.rules || [],
+    rules: [...(next?.rules || [])].sort(compareRules),
     logs: next?.logs || [],
     connections: next?.connections || {},
   };
@@ -264,34 +277,93 @@ function renderSummary() {
   `);
 }
 
-function renderRuleList() {
+function visibleRules() {
   const needle = query.trim().toLowerCase();
-  const rules = state.rules.filter((rule) => {
-    const haystack = `${rule.name} ${rule.group} ${rule.listenHost} ${rule.listenPort} ${rule.targetHost} ${rule.targetPort}`.toLowerCase();
+  return state.rules.filter((rule) => {
+    const haystack = `${rule.name} ${groupOf(rule)} ${rule.listenHost} ${rule.listenPort} ${rule.targetHost} ${rule.targetPort}`.toLowerCase();
     return haystack.includes(needle);
   });
+}
 
-  setMarkup(els.ruleList, rules.length ? rules.map((rule) => {
-    const active = rule.id === selectedId ? 'active' : '';
-    const status = rule.status || 'stopped';
+function rulesByGroup(rules) {
+  const groups = new Map();
+  rules.forEach((rule) => {
+    const group = groupOf(rule);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(rule);
+  });
+  return groups;
+}
+
+function renderRuleList() {
+  const groups = rulesByGroup(visibleRules());
+
+  // Only what identifies a rule goes into the markup. Everything that changes
+  // while rules run is applied by syncRuleList() without rebuilding the rows.
+  setMarkup(els.ruleList, groups.size ? [...groups].map(([group, rules]) => `
+    <section class="rule-group" data-group="${escapeAttr(group)}" aria-label="${escapeAttr(group)}">
+      <div class="group-head">
+        <h3 title="${escapeAttr(group)}">${escapeHtml(group)}</h3>
+        <span class="group-count"></span>
+        <button data-group-action="start" aria-label="Start rules in ${escapeAttr(group)}">Start</button>
+        <button data-group-action="stop" aria-label="Stop rules in ${escapeAttr(group)}">Stop</button>
+      </div>
+      ${rules.map((rule) => {
+    const route = `${rule.listenHost}:${rule.listenPort} → ${rule.targetHost}:${rule.targetPort}`;
     return `
-      <button class="rule-row ${active}" data-id="${escapeAttr(rule.id)}" aria-current="${rule.id === selectedId}">
-        <span class="status-dot ${status}" role="img" aria-label="${status}" title="${escapeAttr(rule.error || status)}"></span>
-        <span class="rule-main">
-          <strong>${escapeHtml(rule.name)}</strong>
-          <small>${escapeHtml(rule.group || 'Default')}<span class="connections"></span></small>
-        </span>
-        <span class="route">${escapeHtml(rule.listenHost)}:${rule.listenPort}<br>${escapeHtml(rule.targetHost)}:${rule.targetPort}</span>
-      </button>
-    `;
-  }).join('') : `<div class="empty">${state.rules.length ? 'No matching rules' : 'No rules yet'}</div>`);
+      <div class="rule-row" data-id="${escapeAttr(rule.id)}">
+        <button class="rule-select">
+          <span class="status-dot" role="img"></span>
+          <span class="rule-main">
+            <span class="rule-title"><strong>${escapeHtml(rule.name)}</strong><span class="rule-state"></span></span>
+            <small title="${escapeAttr(route)}">${escapeHtml(route)}</small>
+          </span>
+        </button>
+        <label class="switch small">
+          <input type="checkbox" aria-label="Enable ${escapeAttr(rule.name)}" />
+          <span></span>
+        </label>
+      </div>`;
+  }).join('')}
+    </section>
+  `).join('') : `<div class="empty">${state.rules.length ? 'No matching rules' : 'No rules yet'}</div>`);
 
-  // Counts change constantly, so update them without rebuilding the rows.
+  syncRuleList(groups);
+}
+
+function setText(element, text) {
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function syncRuleList(groups) {
+  els.ruleList.querySelectorAll('.rule-group').forEach((section) => {
+    const rules = groups.get(section.dataset.group);
+    const running = rules.filter((rule) => rule.status === 'running').length;
+    setText(section.querySelector('.group-count'), `${running}/${rules.length} running`);
+    section.querySelector('[data-group-action="start"]').disabled = running === rules.length;
+    section.querySelector('[data-group-action="stop"]').disabled = !rules.some((rule) => rule.enabled);
+  });
+
   els.ruleList.querySelectorAll('.rule-row').forEach((row) => {
-    const count = state.connections[row.dataset.id] || 0;
-    const text = count ? ` · ${count} connected` : '';
-    const label = row.querySelector('.connections');
-    if (label.textContent !== text) label.textContent = text;
+    const rule = state.rules.find((item) => item.id === row.dataset.id);
+    const status = rule.status || 'stopped';
+    const connections = state.connections[rule.id] || 0;
+    const active = rule.id === selectedId;
+    row.classList.toggle('active', active);
+    row.querySelector('.rule-select').setAttribute('aria-current', String(active));
+
+    const dot = row.querySelector('.status-dot');
+    dot.className = `status-dot ${status}`;
+    dot.title = rule.error || status;
+    dot.setAttribute('aria-label', status);
+
+    const label = row.querySelector('.rule-state');
+    label.classList.toggle('error', status === 'error');
+    setText(label, status === 'error' ? 'Retrying' : connections ? `${connections} connected` : '');
+
+    const toggle = row.querySelector('.switch input');
+    toggle.checked = Boolean(rule.enabled);
+    row.querySelector('.switch').title = rule.enabled ? 'Turn off' : 'Turn on';
   });
 }
 
@@ -362,7 +434,15 @@ els.newBtn.addEventListener('click', async () => {
 });
 
 els.ruleList.addEventListener('click', async (event) => {
-  const id = event.target.closest('.rule-row')?.dataset.id;
+  const action = event.target.closest('[data-group-action]');
+  if (action) {
+    // With a search active, this affects only the rules that are shown.
+    const ids = rulesByGroup(visibleRules()).get(action.closest('.rule-group').dataset.group)?.map((rule) => rule.id);
+    if (ids) await runRuleAction(() => SetRulesEnabled(ids, action.dataset.groupAction === 'start'));
+    return;
+  }
+
+  const id = event.target.closest('.rule-select')?.closest('.rule-row').dataset.id;
   if (!id || id === selectedId) return;
   try {
     if (!await confirmDiscard()) return;
@@ -428,30 +508,26 @@ els.autoLaunch.addEventListener('change', async () => {
   render();
 });
 
-els.enabled.addEventListener('change', async () => {
-  form.enabled = els.enabled.checked;
-  if (!form.id) {
-    renderForm();
-    return;
-  }
+// Start failures are part of the returned state and are shown on the rule.
+async function runRuleAction(action) {
   setMessage('');
   try {
-    applyState(await SetRuleEnabled(form.id, form.enabled));
-    const fresh = state.rules.find((rule) => rule.id === form.id);
-    if (fresh) {
-      form = {
-        ...form,
-        enabled: fresh.enabled,
-        status: fresh.status,
-        error: fresh.error,
-        updatedAt: fresh.updatedAt,
-      };
-      render();
-    }
+    applyState(await action());
   } catch (error) {
     showError(error);
-    render();
+    // The switches already moved, so put them back to the real state.
+    applyState(await GetState().catch(() => state));
   }
+}
+
+els.ruleList.addEventListener('change', async (event) => {
+  const id = event.target.closest('.rule-row')?.dataset.id;
+  if (id) await runRuleAction(() => SetRuleEnabled(id, event.target.checked));
+});
+
+els.enabled.addEventListener('change', async () => {
+  form.enabled = els.enabled.checked;
+  if (form.id) await runRuleAction(() => SetRuleEnabled(form.id, form.enabled));
 });
 
 els.ruleForm.addEventListener('submit', async (event) => {
