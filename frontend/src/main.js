@@ -112,12 +112,13 @@ document.querySelector('#app').innerHTML = `
           </label>
           <label>
             <span>Listen host</span>
-            <input id="listenHost" autocomplete="off" placeholder="127.0.0.1" />
+            <input id="listenHost" autocomplete="off" placeholder="127.0.0.1" aria-describedby="exposureWarning" />
           </label>
           <label>
             <span>Listen port</span>
             <input id="listenPort" type="number" min="1" max="65535" />
           </label>
+          <p class="wide warning" id="exposureWarning" role="status"></p>
           <label>
             <span>Target host</span>
             <input id="targetHost" autocomplete="off" placeholder="localhost" />
@@ -166,6 +167,7 @@ const els = {
   deleteBtn: document.querySelector('#deleteBtn'),
   duplicateBtn: document.querySelector('#duplicateBtn'),
   ruleForm: document.querySelector('#ruleForm'),
+  exposureWarning: document.querySelector('#exposureWarning'),
   message: document.querySelector('#message'),
   logs: document.querySelector('#logs'),
   logScope: document.querySelector('#logScope'),
@@ -188,6 +190,7 @@ const fields = ['name', 'group', 'listenHost', 'listenPort', 'targetHost', 'targ
 Object.entries(fields).forEach(([id, input]) => {
   input.addEventListener('input', () => {
     form[id] = input.type === 'number' ? Number(input.value) : input.value;
+    if (id === 'listenHost') renderExposureWarning();
   });
 });
 
@@ -373,7 +376,20 @@ function syncRuleList(groups) {
   });
 }
 
+// An empty host is saved as 127.0.0.1.
+function isLoopback(host) {
+  const value = host.trim().toLowerCase();
+  return value === '' || value === 'localhost' || value === '::1' || value.startsWith('127.');
+}
+
+function renderExposureWarning() {
+  setText(els.exposureWarning, isLoopback(form.listenHost || '')
+    ? ''
+    : 'Other devices on your network may be able to connect. Use 127.0.0.1 to allow only this Mac.');
+}
+
 function renderForm() {
+  renderExposureWarning();
   els.editorTitle.textContent = form.id ? form.name || 'Untitled Rule' : 'New Rule';
   fields.name.value = form.name || '';
   fields.group.value = form.group || '';

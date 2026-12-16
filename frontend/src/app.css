@@ -454,6 +454,16 @@ textarea {
   grid-column: 1 / -1;
 }
 
+.warning {
+  margin: -4px 0 0;
+  color: var(--warning);
+  font-size: 12px;
+}
+
+.warning:empty {
+  display: none;
+}
+
 .form-actions {
   justify-content: space-between;
   min-height: 36px;

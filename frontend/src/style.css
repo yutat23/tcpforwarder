@@ -40,6 +40,7 @@
   --error: #b83232;
   --error-dot: #c24141;
   --danger: #9f2d2d;
+  --warning: #8a5300;
   --switch-off: #b8c0ce;
   font-family: "Nunito", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   color: var(--text-strong);
@@ -77,6 +78,7 @@
     --error: #ff8585;
     --error-dot: #f06f6f;
     --danger: #ff9a9a;
+    --warning: #f0b45a;
     --switch-off: #657184;
   }
 }

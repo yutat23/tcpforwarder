@@ -60,6 +60,10 @@ running/error counts. Closing the main window keeps forwarding active. Use
 Maintainer release instructions are documented in
 [docs/RELEASING.md](docs/RELEASING.md).
 
+Rules listen on `127.0.0.1` by default, so only this Mac can connect. With another
+listen host, such as `0.0.0.0`, other devices on your network may be able to
+connect; the editor shows a warning for these rules.
+
 Ports below 1024 usually require elevated privileges on macOS. If a rule cannot
 bind its listen address, the rule status changes to `error` and the activity log
 shows the OS error. Enabled rules in this state are retried every 10 seconds, so
