@@ -57,6 +57,7 @@ export namespace main {
 	export class AppState {
 	    rules: Rule[];
 	    logs: Log[];
+	    connections: Record<string, number>;
 	    operationError?: string;
 	
 	    static createFrom(source: any = {}) {
@@ -67,6 +68,7 @@ export namespace main {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.rules = this.convertValues(source["rules"], Rule);
 	        this.logs = this.convertValues(source["logs"], Log);
+	        this.connections = source["connections"];
 	        this.operationError = source["operationError"];
 	    }
 	

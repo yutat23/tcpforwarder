@@ -41,9 +41,11 @@ type Rule struct {
 }
 
 type AppState struct {
-	Rules          []Rule `json:"rules"`
-	Logs           []Log  `json:"logs"`
-	OperationError string `json:"operationError,omitempty"`
+	Rules []Rule `json:"rules"`
+	Logs  []Log  `json:"logs"`
+	// Connections holds the number of established connections by rule ID.
+	Connections    map[string]int `json:"connections"`
+	OperationError string         `json:"operationError,omitempty"`
 }
 
 type Log struct {
@@ -65,9 +67,9 @@ const (
 	dialTimeout      = 10 * time.Second
 	minAcceptBackoff = 5 * time.Millisecond
 	maxAcceptBackoff = time.Second
-	// logEmitInterval limits how often activity alone refreshes the UI.
-	logEmitInterval = 100 * time.Millisecond
-	maxLogs         = 200
+	// emitInterval limits how often activity alone refreshes the UI.
+	emitInterval = 100 * time.Millisecond
+	maxLogs      = 200
 	// maxErrorLogs is how many errors are kept when newer events push them out.
 	maxErrorLogs = 100
 )
@@ -96,8 +98,8 @@ type App struct {
 	logSaveTimer           *time.Timer
 	logSaveGeneration      uint64
 	emitMu                 sync.Mutex
-	logEmitMu              sync.Mutex
-	logEmitTimer           *time.Timer
+	emitTimerMu            sync.Mutex
+	emitTimer              *time.Timer
 	configWriteBlocked     bool
 	configWriteBlockReason error
 	listen                 func(network, address string) (net.Listener, error)
@@ -153,14 +155,31 @@ func (a *App) shutdown(ctx context.Context) {
 	for _, id := range ids {
 		_ = a.stopRule(id)
 	}
-	a.cancelPendingLogEmit()
+	a.cancelPendingEmit()
 	a.flushPendingLogSave()
 }
 
 func (a *App) GetState() AppState {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return AppState{Rules: a.sortedRulesLocked(), Logs: append([]Log(nil), a.logs...)}
+	return AppState{
+		Rules:       a.sortedRulesLocked(),
+		Logs:        append([]Log(nil), a.logs...),
+		Connections: a.connectionCountsLocked(),
+	}
+}
+
+func (a *App) connectionCountsLocked() map[string]int {
+	counts := make(map[string]int, len(a.connections))
+	for id, connections := range a.connections {
+		for connection := range connections {
+			// The target is still being dialed until outgoing is set.
+			if connection.outgoing != nil {
+				counts[id]++
+			}
+		}
+	}
+	return counts
 }
 
 func (a *App) SaveRule(rule Rule) (AppState, error) {
@@ -755,6 +774,7 @@ func (a *App) forward(ruleID string, listener *listenerHandle, incoming net.Conn
 			delete(a.connections, ruleID)
 		}
 		a.mu.Unlock()
+		a.scheduleEmit()
 		close(connection.done)
 	}()
 
@@ -912,7 +932,7 @@ func (a *App) setRuleError(id string, err error) {
 
 func (a *App) appendLog(ruleID, level, message string) {
 	a.addLog(ruleID, level, message)
-	a.scheduleLogEmit()
+	a.scheduleEmit()
 	a.scheduleLogSave()
 }
 
@@ -1005,28 +1025,28 @@ func (a *App) persistPendingLogs() {
 	}
 }
 
-// scheduleLogEmit coalesces UI updates so that a burst of connections does not
+// scheduleEmit coalesces UI updates so that a burst of connections does not
 // send the whole state to the WebView once per log entry.
-func (a *App) scheduleLogEmit() {
-	a.logEmitMu.Lock()
-	defer a.logEmitMu.Unlock()
-	if a.logEmitTimer != nil {
+func (a *App) scheduleEmit() {
+	a.emitTimerMu.Lock()
+	defer a.emitTimerMu.Unlock()
+	if a.emitTimer != nil {
 		return
 	}
-	a.logEmitTimer = time.AfterFunc(logEmitInterval, func() {
-		a.logEmitMu.Lock()
-		a.logEmitTimer = nil
-		a.logEmitMu.Unlock()
+	a.emitTimer = time.AfterFunc(emitInterval, func() {
+		a.emitTimerMu.Lock()
+		a.emitTimer = nil
+		a.emitTimerMu.Unlock()
 		a.emitState()
 	})
 }
 
-func (a *App) cancelPendingLogEmit() {
-	a.logEmitMu.Lock()
-	defer a.logEmitMu.Unlock()
-	if a.logEmitTimer != nil {
-		a.logEmitTimer.Stop()
-		a.logEmitTimer = nil
+func (a *App) cancelPendingEmit() {
+	a.emitTimerMu.Lock()
+	defer a.emitTimerMu.Unlock()
+	if a.emitTimer != nil {
+		a.emitTimer.Stop()
+		a.emitTimer = nil
 	}
 }
 

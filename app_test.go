@@ -581,6 +581,56 @@ func TestAcceptLoopSurvivesTemporaryErrors(t *testing.T) {
 	}
 }
 
+func TestStateCountsEstablishedConnections(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			conn, err := target.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(conn, conn)
+				_ = conn.Close()
+			}()
+		}
+	}()
+
+	app, listenAddr := startTestRule(t, target.Addr().(*net.TCPAddr).Port)
+	waitForCount := func(want int) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for app.GetState().Connections["test"] != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("connections = %d, want %d", app.GetState().Connections["test"], want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitForCount(0)
+	first, err := net.Dial("tcp", listenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := net.Dial("tcp", listenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	waitForCount(2)
+	_ = first.Close()
+	waitForCount(1)
+	if err := app.stopRule("test"); err != nil {
+		t.Fatal(err)
+	}
+	waitForCount(0)
+}
+
 func TestDialTimeoutIsLogged(t *testing.T) {
 	app, listenAddr := startTestRule(t, 65000)
 	if err := app.stopRule("test"); err != nil {

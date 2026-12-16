@@ -28,7 +28,7 @@ const emptyRule = () => ({
   notes: '',
 });
 
-let state = { rules: [], logs: [] };
+let state = { rules: [], logs: [], connections: {} };
 let selectedId = '';
 let query = '';
 let logLevel = 'all';
@@ -218,6 +218,7 @@ function applyState(next) {
   state = {
     rules: next?.rules || [],
     logs: next?.logs || [],
+    connections: next?.connections || {},
   };
   if (selectedId && !state.rules.some((rule) => rule.id === selectedId)) {
     selectNew();
@@ -253,9 +254,11 @@ function renderSummary() {
   const running = state.rules.filter((rule) => rule.status === 'running').length;
   const stopped = state.rules.filter((rule) => rule.status === 'stopped').length;
   const errors = state.rules.filter((rule) => rule.status === 'error').length;
+  const connections = Object.values(state.connections).reduce((total, count) => total + count, 0);
   setMarkup(els.summary, `
     <div><strong>${state.rules.length}</strong><span>Total rules</span></div>
     <div><strong>${running}</strong><span>Running</span></div>
+    <div><strong>${connections}</strong><span>Connections</span></div>
     <div><strong>${stopped}</strong><span>Stopped</span></div>
     <div><strong>${errors}</strong><span>Needs attention</span></div>
   `);
@@ -276,12 +279,20 @@ function renderRuleList() {
         <span class="status-dot ${status}" role="img" aria-label="${status}" title="${escapeAttr(rule.error || status)}"></span>
         <span class="rule-main">
           <strong>${escapeHtml(rule.name)}</strong>
-          <small>${escapeHtml(rule.group || 'Default')}</small>
+          <small>${escapeHtml(rule.group || 'Default')}<span class="connections"></span></small>
         </span>
         <span class="route">${escapeHtml(rule.listenHost)}:${rule.listenPort}<br>${escapeHtml(rule.targetHost)}:${rule.targetPort}</span>
       </button>
     `;
   }).join('') : `<div class="empty">${state.rules.length ? 'No matching rules' : 'No rules yet'}</div>`);
+
+  // Counts change constantly, so update them without rebuilding the rows.
+  els.ruleList.querySelectorAll('.rule-row').forEach((row) => {
+    const count = state.connections[row.dataset.id] || 0;
+    const text = count ? ` · ${count} connected` : '';
+    const label = row.querySelector('.connections');
+    if (label.textContent !== text) label.textContent = text;
+  });
 }
 
 function renderForm() {
