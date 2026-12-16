@@ -31,6 +31,8 @@ const emptyRule = () => ({
 let state = { rules: [], logs: [] };
 let selectedId = '';
 let query = '';
+let logLevel = 'all';
+let logScope = 'all';
 let form = emptyRule();
 let message = '';
 let messageIsError = false;
@@ -131,7 +133,16 @@ document.querySelector('#app').innerHTML = `
         <section class="logs">
           <div class="pane-head">
             <h2>Activity</h2>
-            <span class="muted">Latest 200 events</span>
+            <div class="log-filters">
+              <select id="logScope" aria-label="Filter activity by rule">
+                <option value="all">All rules</option>
+                <option value="selected">Selected rule</option>
+              </select>
+              <select id="logLevel" aria-label="Filter activity by level">
+                <option value="all">All events</option>
+                <option value="error">Errors only</option>
+              </select>
+            </div>
           </div>
           <div id="logs" class="log-list"></div>
         </section>
@@ -150,6 +161,8 @@ const els = {
   ruleForm: document.querySelector('#ruleForm'),
   message: document.querySelector('#message'),
   logs: document.querySelector('#logs'),
+  logScope: document.querySelector('#logScope'),
+  logLevel: document.querySelector('#logLevel'),
   importBtn: document.querySelector('#importBtn'),
   exportBtn: document.querySelector('#exportBtn'),
   configBtn: document.querySelector('#configBtn'),
@@ -289,7 +302,8 @@ function renderForm() {
 }
 
 function renderLogs() {
-  const logs = [...state.logs].reverse();
+  const logs = state.logs.filter((log) => (logLevel === 'all' || log.level === logLevel)
+    && (logScope === 'all' || log.ruleId === selectedId)).reverse();
   setMarkup(els.logs, logs.length ? logs.map((log) => {
     const rule = state.rules.find((item) => item.id === log.ruleId);
     return `
@@ -299,7 +313,7 @@ function renderLogs() {
         <p>${escapeHtml(rule?.name || 'system')}: ${escapeHtml(log.message)}</p>
       </div>
     `;
-  }).join('') : '<div class="empty">No activity yet</div>');
+  }).join('') : `<div class="empty">${state.logs.length ? 'No matching activity' : 'No activity yet'}</div>`);
 }
 
 function readForm() {
@@ -354,6 +368,16 @@ els.ruleList.addEventListener('click', async (event) => {
 els.search.addEventListener('input', (event) => {
   query = event.target.value;
   renderRuleList();
+});
+
+els.logScope.addEventListener('change', () => {
+  logScope = els.logScope.value;
+  renderLogs();
+});
+
+els.logLevel.addEventListener('change', () => {
+  logLevel = els.logLevel.value;
+  renderLogs();
 });
 
 els.uiScale.addEventListener('change', () => {

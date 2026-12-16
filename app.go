@@ -67,6 +67,9 @@ const (
 	maxAcceptBackoff = time.Second
 	// logEmitInterval limits how often activity alone refreshes the UI.
 	logEmitInterval = 100 * time.Millisecond
+	maxLogs         = 200
+	// maxErrorLogs is how many errors are kept when newer events push them out.
+	maxErrorLogs = 100
 )
 
 type listenerHandle struct {
@@ -821,10 +824,7 @@ func (a *App) load() error {
 		a.rules[rule.ID] = rule
 	}
 	if len(payload.Logs) > 0 {
-		if len(payload.Logs) > 200 {
-			payload.Logs = payload.Logs[len(payload.Logs)-200:]
-		}
-		a.logs = payload.Logs
+		a.logs = trimLogs(payload.Logs)
 	}
 	return nil
 }
@@ -923,16 +923,41 @@ func (a *App) appendLogWithoutSave(ruleID, level, message string) {
 
 func (a *App) addLog(ruleID, level, message string) {
 	a.mu.Lock()
-	a.logs = append(a.logs, Log{
+	a.logs = trimLogs(append(a.logs, Log{
 		Time:    time.Now().Format(time.RFC3339),
 		RuleID:  ruleID,
 		Level:   level,
 		Message: message,
-	})
-	if len(a.logs) > 200 {
-		a.logs = a.logs[len(a.logs)-200:]
-	}
+	}))
 	a.mu.Unlock()
+}
+
+// trimLogs drops the oldest entries beyond maxLogs, keeping the latest
+// maxErrorLogs errors so that routine connection events do not push them out.
+func trimLogs(logs []Log) []Log {
+	excess := len(logs) - maxLogs
+	if excess <= 0 {
+		return logs
+	}
+	errorCount := 0
+	for _, entry := range logs {
+		if entry.Level == "error" {
+			errorCount++
+		}
+	}
+	kept := make([]Log, 0, maxLogs)
+	for _, entry := range logs {
+		isError := entry.Level == "error"
+		if excess > 0 && (!isError || errorCount > maxErrorLogs) {
+			excess--
+			if isError {
+				errorCount--
+			}
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	return kept
 }
 
 func (a *App) scheduleLogSave() {

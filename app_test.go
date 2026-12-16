@@ -670,6 +670,49 @@ func TestRulesWithSameNameHaveStableOrder(t *testing.T) {
 	}
 }
 
+func TestTrimLogsKeepsRecentErrors(t *testing.T) {
+	build := func(level string, count int) []Log {
+		logs := make([]Log, count)
+		for i := range logs {
+			logs[i] = Log{Level: level, Message: fmt.Sprintf("%s-%d", level, i)}
+		}
+		return logs
+	}
+	count := func(logs []Log, level string) int {
+		total := 0
+		for _, entry := range logs {
+			if entry.Level == level {
+				total++
+			}
+		}
+		return total
+	}
+
+	tests := []struct {
+		name       string
+		logs       []Log
+		wantErrors int
+		wantInfos  int
+		wantLast   string
+	}{
+		{"below the limit", append(build("error", 5), build("info", 10)...), 5, 10, "info-9"},
+		{"old errors survive connections", append(build("error", 5), build("info", 500)...), 5, 195, "info-499"},
+		{"errors are capped", append(build("error", 150), build("info", 500)...), 100, 100, "info-499"},
+		{"only errors", build("error", 300), 200, 0, "error-299"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := trimLogs(test.logs)
+			if errors, infos := count(got, "error"), count(got, "info"); errors != test.wantErrors || infos != test.wantInfos {
+				t.Fatalf("kept %d errors and %d infos, want %d and %d", errors, infos, test.wantErrors, test.wantInfos)
+			}
+			if last := got[len(got)-1].Message; last != test.wantLast {
+				t.Fatalf("last entry = %q, want %q", last, test.wantLast)
+			}
+		})
+	}
+}
+
 func countLogs(app *App, prefix string) int {
 	count := 0
 	for _, entry := range app.GetState().Logs {

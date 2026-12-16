@@ -157,6 +157,7 @@ button:disabled {
 button:focus-visible,
 .auto-launch input:focus-visible,
 .scale-control select:focus-visible,
+.log-filters select:focus-visible,
 .switch input:focus-visible + span {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
@@ -420,6 +421,21 @@ textarea {
   margin-top: 10px;
   padding-top: 9px;
   border-top: 1px solid var(--divider);
+}
+
+.log-filters {
+  display: flex;
+  gap: 6px;
+}
+
+.log-filters select {
+  height: 26px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-control);
+  color: var(--text-strong);
+  font-size: 11px;
 }
 
 .log-list {
