@@ -67,6 +67,8 @@ const (
 	dialTimeout      = 10 * time.Second
 	minAcceptBackoff = 5 * time.Millisecond
 	maxAcceptBackoff = time.Second
+	// retryInterval is how often rules that failed to start are tried again.
+	retryInterval = 10 * time.Second
 	// emitInterval limits how often activity alone refreshes the UI.
 	emitInterval = 100 * time.Millisecond
 	maxLogs      = 200
@@ -95,6 +97,7 @@ type App struct {
 	startMu                sync.Mutex
 	saveMu                 sync.Mutex
 	logSaveMu              sync.Mutex
+	stopRetrying           func()
 	logSaveTimer           *time.Timer
 	logSaveGeneration      uint64
 	emitMu                 sync.Mutex
@@ -138,6 +141,7 @@ func (a *App) startup(ctx context.Context) {
 		a.handleConfigLoadError(err)
 	}
 	a.startEnabledRules()
+	a.stopRetrying = a.startRetrying(retryInterval)
 }
 
 func (a *App) domReady(ctx context.Context) {
@@ -146,6 +150,9 @@ func (a *App) domReady(ctx context.Context) {
 
 func (a *App) shutdown(ctx context.Context) {
 	a.destroyTray()
+	if a.stopRetrying != nil {
+		a.stopRetrying()
+	}
 	a.mu.Lock()
 	ids := make([]string, 0, len(a.listeners))
 	for id := range a.listeners {
@@ -244,16 +251,16 @@ func (a *App) DeleteRule(id string) (AppState, error) {
 	if strings.TrimSpace(id) == "" {
 		return a.GetState(), errors.New("rule id is required")
 	}
+	// Remove the rule before stopping it so that a concurrent start cannot
+	// register a new listener for it.
 	a.mu.Lock()
 	_, exists := a.rules[id]
+	delete(a.rules, id)
 	a.mu.Unlock()
 	if !exists {
 		return a.GetState(), errors.New("rule not found")
 	}
 	_ = a.stopRule(id)
-	a.mu.Lock()
-	delete(a.rules, id)
-	a.mu.Unlock()
 	if err := a.save(); err != nil {
 		return a.GetState(), err
 	}
@@ -274,20 +281,24 @@ func (a *App) SetRuleEnabled(id string, enabled bool) (AppState, error) {
 	a.rules[id] = rule
 	a.mu.Unlock()
 
-	var err error
+	var operationErr error
 	if enabled {
-		err = a.startRule(id)
+		operationErr = a.startRule(id)
 	} else {
-		err = a.stopRule(id)
+		operationErr = a.stopRule(id)
 	}
-	if err != nil {
-		a.setRuleError(id, err)
+	if operationErr != nil {
+		a.setRuleError(id, operationErr)
 	}
-	if saveErr := a.save(); saveErr != nil {
-		return a.GetState(), saveErr
+	if err := a.save(); err != nil {
+		return a.GetState(), err
 	}
 	a.emitState()
-	return a.GetState(), err
+	state := a.GetState()
+	if operationErr != nil {
+		state.OperationError = operationErr.Error()
+	}
+	return state, nil
 }
 
 func (a *App) setAllRulesEnabled(enabled bool) error {
@@ -414,17 +425,13 @@ func (a *App) ImportConfig() (AppState, error) {
 // replaceRules stops every listener and swaps in rules that have already been
 // validated by prepareImportedRules.
 func (a *App) replaceRules(rules []Rule) error {
+	// Swap the rules in the same step that collects the old listeners so that a
+	// concurrent start cannot leave a listener behind for a replaced rule.
 	a.mu.Lock()
 	ids := make([]string, 0, len(a.listeners))
 	for id := range a.listeners {
 		ids = append(ids, id)
 	}
-	a.mu.Unlock()
-	for _, id := range ids {
-		_ = a.stopRule(id)
-	}
-
-	a.mu.Lock()
 	a.rules = map[string]Rule{}
 	for _, rule := range rules {
 		rule.Status = "stopped"
@@ -432,6 +439,9 @@ func (a *App) replaceRules(rules []Rule) error {
 		a.rules[rule.ID] = rule
 	}
 	a.mu.Unlock()
+	for _, id := range ids {
+		_ = a.stopRule(id)
+	}
 	a.startEnabledRules()
 	return a.save()
 }
@@ -612,6 +622,59 @@ func (a *App) startEnabledRules() {
 	for _, id := range ids {
 		if err := a.startRule(id); err != nil {
 			a.setRuleError(id, err)
+		}
+	}
+}
+
+// startRetrying periodically retries failed rules until the returned function is
+// called. This recovers rules whose port was in use or whose listen address was
+// not available yet, for example right after login.
+func (a *App) startRetrying(interval time.Duration) (stop func()) {
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-ticker.C:
+				a.retryFailedRules()
+			}
+		}
+	}()
+	return func() {
+		close(quit)
+		<-done
+	}
+}
+
+func (a *App) retryFailedRules() {
+	a.mu.Lock()
+	rules := a.sortedRulesLocked()
+	a.mu.Unlock()
+	for _, rule := range rules {
+		if !rule.Enabled || rule.Status != "error" {
+			continue
+		}
+		err := a.startRule(rule.ID)
+		if err == nil {
+			continue
+		}
+		// Report only a new reason, and leave the rule alone if it was disabled
+		// or edited in the meantime.
+		a.mu.Lock()
+		latest, ok := a.rules[rule.ID]
+		changed := ok && latest.Enabled && latest.Status == "error" && latest.Error != err.Error()
+		if changed {
+			latest.Error = err.Error()
+			a.rules[rule.ID] = latest
+		}
+		a.mu.Unlock()
+		if changed {
+			a.appendLog(rule.ID, "error", err.Error())
 		}
 	}
 }

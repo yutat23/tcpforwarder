@@ -61,4 +61,5 @@ Maintainer release instructions are documented in
 
 Ports below 1024 usually require elevated privileges on macOS. If a rule cannot
 bind its listen address, the rule status changes to `error` and the activity log
-shows the OS error.
+shows the OS error. Enabled rules in this state are retried every 10 seconds, so
+they start once the port or listen address becomes available.

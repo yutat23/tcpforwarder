@@ -308,7 +308,9 @@ function renderForm() {
   els.deleteBtn.disabled = !form.id;
   // A rule that is failing matters more than an earlier "Saved".
   const showRuleError = Boolean(form.error) && !messageIsError;
-  els.message.textContent = showRuleError ? form.error : message;
+  els.message.textContent = showRuleError
+    ? `${message ? `${message}. ` : ''}Not running: ${form.error}. Retrying automatically.`
+    : message;
   els.message.className = `message ${showRuleError || messageIsError ? 'error' : ''}`;
 }
 
@@ -466,11 +468,8 @@ els.ruleForm.addEventListener('submit', async (event) => {
       selectedId = match.id;
       form = { ...match };
     }
-    if (next.operationError) {
-      setMessage(`Saved, but failed to start: ${next.operationError}`, true);
-    } else {
-      setMessage('Saved');
-    }
+    // A start failure is shown from the rule itself, so it clears on recovery.
+    setMessage('Saved');
     render();
   } catch (error) {
     showError(error);

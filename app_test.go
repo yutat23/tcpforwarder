@@ -684,6 +684,74 @@ func TestReplaceRulesStopsOldListenersAndPersists(t *testing.T) {
 	}
 }
 
+func TestFailedRuleStartsOnceThePortIsFree(t *testing.T) {
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+
+	app := NewApp()
+	app.configPath = filepath.Join(t.TempDir(), "config.json")
+	state, err := app.SaveRule(Rule{
+		ID:         "test",
+		Name:       "test",
+		ListenHost: "127.0.0.1",
+		ListenPort: occupied.Addr().(*net.TCPAddr).Port,
+		TargetHost: "127.0.0.1",
+		TargetPort: 80,
+		Enabled:    true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.flushPendingLogSave()
+	defer app.stopRule("test")
+	logsBefore := len(state.Logs)
+
+	app.retryFailedRules()
+	state = app.GetState()
+	if state.Rules[0].Status != "error" {
+		t.Fatalf("status = %q while the port is in use, want error", state.Rules[0].Status)
+	}
+	if len(state.Logs) != logsBefore {
+		t.Fatalf("retrying logged the same error again: %+v", state.Logs[logsBefore:])
+	}
+
+	_ = occupied.Close()
+	stop := app.startRetrying(5 * time.Millisecond)
+	defer stop()
+	deadline := time.Now().Add(5 * time.Second)
+	for app.GetState().Rules[0].Status != "running" {
+		if time.Now().After(deadline) {
+			t.Fatalf("rule did not recover: %+v", app.GetState().Rules[0])
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := app.GetState().Rules[0].Error; got != "" {
+		t.Fatalf("recovered rule still reports %q", got)
+	}
+}
+
+func TestRetryLeavesDisabledRulesAlone(t *testing.T) {
+	app := NewApp()
+	app.configPath = filepath.Join(t.TempDir(), "config.json")
+	app.rules["test"] = Rule{ID: "test", Name: "test", ListenHost: "127.0.0.1", ListenPort: 8080, TargetHost: "127.0.0.1", TargetPort: 80, Enabled: true, Status: "error", Error: "old"}
+	app.listen = func(network, address string) (net.Listener, error) {
+		// The user turns the rule off while the retry is in progress.
+		if _, err := app.SetRuleEnabled("test", false); err != nil {
+			t.Error(err)
+		}
+		return nil, errors.New("address unavailable")
+	}
+	app.retryFailedRules()
+	rule := app.GetState().Rules[0]
+	if rule.Status != "stopped" || rule.Error != "" {
+		t.Fatalf("disabled rule was marked as failed: %+v", rule)
+	}
+	app.flushPendingLogSave()
+}
+
 func TestRevealConfigOpensConfigDirectory(t *testing.T) {
 	app := NewApp()
 	dir := filepath.Join(t.TempDir(), "Application Support", "tcpforwarder")
