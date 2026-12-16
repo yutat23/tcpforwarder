@@ -7,7 +7,8 @@ started, stopped, saved, imported, and exported from a Wails UI.
 
 ## Features
 
-- Add, edit, delete, search, and group forwarding rules.
+- Add, edit, duplicate, delete, search, and group forwarding rules.
+- Use ⌘N for a new rule, ⌘S to save, and ⌘F to search.
 - Start or stop each rule, or all rules in a group, from the rule list.
 - Persist rules and recent activity to `~/Library/Application Support/tcpforwarder/config.json`.
 - See the number of established connections for each rule.

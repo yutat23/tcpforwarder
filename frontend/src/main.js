@@ -38,6 +38,10 @@ let form = emptyRule();
 let message = '';
 let messageIsError = false;
 let autoLaunchState = { enabled: false, available: false, message: 'Checking launch at login...' };
+let saving = false;
+// On macOS, Ctrl+N and Ctrl+F move the text cursor, so only Command is used.
+const isMac = navigator.platform.startsWith('Mac');
+const shortcutLabel = (key) => (isMac ? `⌘${key}` : `Ctrl+${key}`);
 const scaleOptions = [70, 80, 90, 100, 110];
 let uiScale = loadUiScale();
 setPageZoom(uiScale);
@@ -75,9 +79,9 @@ document.querySelector('#app').innerHTML = `
       <aside class="rules-pane">
         <div class="pane-head">
           <h2>Rules</h2>
-          <button class="primary" id="newBtn">New Rule</button>
+          <button class="primary" id="newBtn" title="New rule (${shortcutLabel('N')})">New Rule</button>
         </div>
-        <input class="search" id="search" aria-label="Search rules" placeholder="Search name, group, host, port" />
+        <input class="search" id="search" aria-label="Search rules" title="Search (${shortcutLabel('F')})" placeholder="Search name, group, host, port" />
         <div class="rule-list" id="ruleList"></div>
       </aside>
 
@@ -92,6 +96,7 @@ document.querySelector('#app').innerHTML = `
               <input id="enabled" type="checkbox" aria-label="Enable this rule" />
               <span></span>
             </label>
+            <button class="secondary" id="duplicateBtn" title="Create a new rule from this one">Duplicate</button>
             <button class="danger" id="deleteBtn">Delete</button>
           </div>
         </div>
@@ -127,7 +132,7 @@ document.querySelector('#app').innerHTML = `
           </label>
           <div class="wide form-actions">
             <p id="message" class="message" role="status"></p>
-            <button class="primary" type="submit">Save Rule</button>
+            <button class="primary" type="submit" title="Save rule (${shortcutLabel('S')})">Save Rule</button>
           </div>
         </form>
 
@@ -159,6 +164,7 @@ const els = {
   editorTitle: document.querySelector('#editorTitle'),
   enabled: document.querySelector('#enabled'),
   deleteBtn: document.querySelector('#deleteBtn'),
+  duplicateBtn: document.querySelector('#duplicateBtn'),
   ruleForm: document.querySelector('#ruleForm'),
   message: document.querySelector('#message'),
   logs: document.querySelector('#logs'),
@@ -378,6 +384,7 @@ function renderForm() {
   fields.notes.value = form.notes || '';
   els.enabled.checked = Boolean(form.enabled);
   els.deleteBtn.disabled = !form.id;
+  els.duplicateBtn.disabled = !form.id;
   // A rule that is failing matters more than an earlier "Saved".
   const showRuleError = Boolean(form.error) && !messageIsError;
   els.message.textContent = showRuleError
@@ -421,12 +428,53 @@ function selectNew() {
   setMessage('');
 }
 
-els.newBtn.addEventListener('click', async () => {
+function revealSelectedRule() {
+  els.ruleList.querySelector('.rule-row.active')?.scrollIntoView({ block: 'nearest' });
+}
+
+async function startNewRule() {
   try {
     if (!await confirmDiscard()) return;
     selectNew();
     render();
     fields.name.focus();
+  } catch (error) {
+    showError(error);
+    renderForm();
+  }
+}
+
+function nextFreePort(port) {
+  const used = new Set(state.rules.map((rule) => rule.listenPort));
+  let candidate = port;
+  while (used.has(candidate) && candidate < 65535) candidate += 1;
+  return candidate;
+}
+
+els.newBtn.addEventListener('click', startNewRule);
+
+els.duplicateBtn.addEventListener('click', async () => {
+  const { id } = form;
+  try {
+    if (!await confirmDiscard()) return;
+    const source = state.rules.find((rule) => rule.id === id);
+    if (!source) return;
+    selectNew();
+    form = {
+      ...form,
+      name: `${source.name} copy`,
+      group: source.group,
+      listenHost: source.listenHost,
+      listenPort: nextFreePort(source.listenPort),
+      targetHost: source.targetHost,
+      targetPort: source.targetPort,
+      enabled: source.enabled,
+      notes: source.notes,
+    };
+    setMessage('Not saved yet');
+    render();
+    fields.name.focus();
+    fields.name.select();
   } catch (error) {
     showError(error);
     renderForm();
@@ -475,6 +523,18 @@ els.logLevel.addEventListener('change', () => {
 
 els.uiScale.addEventListener('change', () => {
   applyUiScale(Number(els.uiScale.value));
+});
+
+document.addEventListener('keydown', (event) => {
+  if (!(isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey) || event.shiftKey || event.altKey) return;
+  const shortcut = {
+    n: startNewRule,
+    s: () => els.ruleForm.requestSubmit(),
+    f: () => els.search.select(),
+  }[event.key.toLowerCase()];
+  if (!shortcut) return;
+  event.preventDefault();
+  if (!event.repeat) shortcut();
 });
 
 document.addEventListener('keydown', (event) => {
@@ -532,6 +592,8 @@ els.enabled.addEventListener('change', async () => {
 
 els.ruleForm.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (saving) return;
+  saving = true;
   try {
     const saved = readForm();
     const knownIds = new Set(state.rules.map((rule) => rule.id));
@@ -546,10 +608,17 @@ els.ruleForm.addEventListener('submit', async (event) => {
     }
     // A start failure is shown from the rule itself, so it clears on recovery.
     setMessage('Saved');
+    if (match && !saved.id && !visibleRules().includes(match)) {
+      query = '';
+      els.search.value = '';
+    }
     render();
+    revealSelectedRule();
   } catch (error) {
     showError(error);
     renderForm();
+  } finally {
+    saving = false;
   }
 });
 
