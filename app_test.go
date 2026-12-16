@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -514,6 +517,98 @@ func TestConcurrentLogsLeaveValidLatestConfig(t *testing.T) {
 	}
 }
 
+// flakyListener fails the first Accept calls with a temporary error.
+type flakyListener struct {
+	net.Listener
+	failures atomic.Int32
+}
+
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.failures.Add(-1) >= 0 {
+		return nil, errors.New("too many open files")
+	}
+	return l.Listener.Accept()
+}
+
+func TestAcceptLoopSurvivesTemporaryErrors(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		conn, err := target.Accept()
+		if err == nil {
+			_, _ = conn.Write([]byte("x"))
+			_ = conn.Close()
+		}
+	}()
+
+	app := NewApp()
+	app.configPath = filepath.Join(t.TempDir(), "config.json")
+	var listenAddr string
+	app.listen = func(network, address string) (net.Listener, error) {
+		listener, err := net.Listen(network, "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		listenAddr = listener.Addr().String()
+		flaky := &flakyListener{Listener: listener}
+		flaky.failures.Store(3)
+		return flaky, nil
+	}
+	app.rules["test"] = Rule{ID: "test", Name: "test", ListenHost: "127.0.0.1", ListenPort: 8080, TargetHost: "127.0.0.1", TargetPort: target.Addr().(*net.TCPAddr).Port, Enabled: true}
+	if err := app.startRule("test"); err != nil {
+		t.Fatal(err)
+	}
+	defer app.flushPendingLogSave()
+	defer app.stopRule("test")
+
+	client, err := net.Dial("tcp", listenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := client.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]byte, 1)
+	if _, err := io.ReadFull(client, buffer); err != nil {
+		t.Fatalf("listener stopped forwarding after temporary accept errors: %v", err)
+	}
+	if got := countLogs(app, "Accept failed"); got != 1 {
+		t.Fatalf("accept failure logs = %d, want 1 per outage", got)
+	}
+}
+
+func TestDialTimeoutIsLogged(t *testing.T) {
+	app, listenAddr := startTestRule(t, 65000)
+	if err := app.stopRule("test"); err != nil {
+		t.Fatal(err)
+	}
+	app.dialTimeout = 10 * time.Millisecond
+	app.dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if err := app.startRule("test"); err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := net.Dial("tcp", listenAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for countLogs(app, "Dial failed") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("dial timeout was not logged")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestReplaceRulesStopsOldListenersAndPersists(t *testing.T) {
 	app, listenAddr := startTestRule(t, 65000)
 	if err := app.replaceRules([]Rule{{ID: "new", Name: "new", ListenHost: "127.0.0.1", ListenPort: 8080, TargetHost: "localhost", TargetPort: 80}}); err != nil {
@@ -557,6 +652,32 @@ func TestRevealConfigOpensConfigDirectory(t *testing.T) {
 	if _, err := os.Stat(dir); err != nil {
 		t.Fatalf("config directory was not created: %v", err)
 	}
+}
+
+func TestRulesWithSameNameHaveStableOrder(t *testing.T) {
+	app := NewApp()
+	for _, id := range []string{"c", "a", "d", "b"} {
+		app.rules[id] = Rule{ID: id, Name: "same", Group: "same"}
+	}
+	for range 20 {
+		var order string
+		for _, rule := range app.GetState().Rules {
+			order += rule.ID
+		}
+		if order != "abcd" {
+			t.Fatalf("rule order = %q, want %q", order, "abcd")
+		}
+	}
+}
+
+func countLogs(app *App, prefix string) int {
+	count := 0
+	for _, entry := range app.GetState().Logs {
+		if strings.HasPrefix(entry.Message, prefix) {
+			count++
+		}
+	}
+	return count
 }
 
 func startTestRule(t *testing.T, targetPort int) (*App, string) {

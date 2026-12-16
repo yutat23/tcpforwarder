@@ -61,8 +61,17 @@ type AutoLaunchState struct {
 
 const launchAgentLabel = "com.yutat23.tcpforwarder"
 
+const (
+	dialTimeout      = 10 * time.Second
+	minAcceptBackoff = 5 * time.Millisecond
+	maxAcceptBackoff = time.Second
+	// logEmitInterval limits how often activity alone refreshes the UI.
+	logEmitInterval = 100 * time.Millisecond
+)
+
 type listenerHandle struct {
 	listener net.Listener
+	stop     chan struct{}
 	done     chan struct{}
 }
 
@@ -83,10 +92,14 @@ type App struct {
 	logSaveMu              sync.Mutex
 	logSaveTimer           *time.Timer
 	logSaveGeneration      uint64
+	emitMu                 sync.Mutex
+	logEmitMu              sync.Mutex
+	logEmitTimer           *time.Timer
 	configWriteBlocked     bool
 	configWriteBlockReason error
 	listen                 func(network, address string) (net.Listener, error)
 	dial                   func(ctx context.Context, network, address string) (net.Conn, error)
+	dialTimeout            time.Duration
 	openPath               func(path string) error
 	platform               string
 	executablePath         func() (string, error)
@@ -105,6 +118,7 @@ func NewApp() *App {
 		logs:           []Log{},
 		listen:         net.Listen,
 		dial:           (&net.Dialer{}).DialContext,
+		dialTimeout:    dialTimeout,
 		openPath:       openInFinder,
 		platform:       goruntime.GOOS,
 		executablePath: os.Executable,
@@ -136,6 +150,7 @@ func (a *App) shutdown(ctx context.Context) {
 	for _, id := range ids {
 		_ = a.stopRule(id)
 	}
+	a.cancelPendingLogEmit()
 	a.flushPendingLogSave()
 }
 
@@ -256,36 +271,36 @@ func (a *App) SetRuleEnabled(id string, enabled bool) (AppState, error) {
 func (a *App) setAllRulesEnabled(enabled bool) error {
 	now := time.Now().Format(time.RFC3339)
 	a.mu.Lock()
-	ids := make([]string, 0, len(a.rules))
-	for id, rule := range a.rules {
+	rules := a.sortedRulesLocked()
+	for _, rule := range rules {
 		rule.Enabled = enabled
 		rule.UpdatedAt = now
-		a.rules[id] = rule
-		ids = append(ids, id)
+		a.rules[rule.ID] = rule
 	}
 	a.mu.Unlock()
 
 	var operationErrors []string
-	for _, id := range ids {
+	for _, rule := range rules {
 		var err error
 		if enabled {
-			err = a.startRule(id)
+			err = a.startRule(rule.ID)
 		} else {
-			err = a.stopRule(id)
+			err = a.stopRule(rule.ID)
 		}
 		if err != nil {
-			a.setRuleError(id, err)
-			operationErrors = append(operationErrors, id+": "+err.Error())
+			a.setRuleError(rule.ID, err)
+			operationErrors = append(operationErrors, rule.Name+": "+err.Error())
 		}
 	}
 	if err := a.save(); err != nil {
 		operationErrors = append(operationErrors, "save: "+err.Error())
 	}
-	a.appendLog("", "info", map[bool]string{true: "Started all rules", false: "Stopped all rules"}[enabled])
-	a.emitState()
 	if len(operationErrors) > 0 {
+		a.emitState()
 		return errors.New(strings.Join(operationErrors, "; "))
 	}
+	a.appendLog("", "info", map[bool]string{true: "Started all rules", false: "Stopped all rules"}[enabled])
+	a.emitState()
 	return nil
 }
 
@@ -606,7 +621,7 @@ func (a *App) startRule(id string) error {
 		if err != nil {
 			return err
 		}
-		handle := &listenerHandle{listener: ln, done: make(chan struct{})}
+		handle := &listenerHandle{listener: ln, stop: make(chan struct{}), done: make(chan struct{})}
 
 		a.mu.Lock()
 		latest, exists := a.rules[id]
@@ -666,6 +681,7 @@ func (a *App) stopRule(id string) error {
 		}
 	}
 	if ok {
+		close(handle.stop)
 		_ = handle.listener.Close()
 		<-handle.done
 	}
@@ -680,18 +696,36 @@ func (a *App) stopRule(id string) error {
 
 func (a *App) acceptLoop(ruleID string, handle *listenerHandle) {
 	defer close(handle.done)
+	var backoff time.Duration
 	for {
 		conn, err := handle.listener.Accept()
 		if err != nil {
-			return
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			// Errors such as running out of file descriptors are temporary. Keep
+			// the listener alive instead of leaving a rule that only looks running.
+			if backoff == 0 {
+				a.appendLog(ruleID, "error", "Accept failed, retrying: "+err.Error())
+				backoff = minAcceptBackoff
+			} else {
+				backoff = min(backoff*2, maxAcceptBackoff)
+			}
+			select {
+			case <-handle.stop:
+				return
+			case <-time.After(backoff):
+			}
+			continue
 		}
+		backoff = 0
 		go a.forward(ruleID, handle, conn)
 	}
 }
 
 func (a *App) forward(ruleID string, listener *listenerHandle, incoming net.Conn) {
 	defer incoming.Close()
-	dialCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	dialCtx, cancel := context.WithTimeout(context.Background(), a.dialTimeout)
 	connection := &connectionHandle{incoming: incoming, cancel: cancel, done: make(chan struct{})}
 
 	a.mu.Lock()
@@ -724,7 +758,8 @@ func (a *App) forward(ruleID string, listener *listenerHandle, incoming net.Conn
 	targetAddr := net.JoinHostPort(rule.TargetHost, strconv.Itoa(rule.TargetPort))
 	outgoing, err := dial(dialCtx, "tcp", targetAddr)
 	if err != nil {
-		if dialCtx.Err() == nil {
+		// Stopping the rule cancels the dial; a timeout is a real failure.
+		if !errors.Is(dialCtx.Err(), context.Canceled) {
 			a.appendLog(ruleID, "error", "Dial failed: "+err.Error())
 		}
 		return
@@ -877,7 +912,7 @@ func (a *App) setRuleError(id string, err error) {
 
 func (a *App) appendLog(ruleID, level, message string) {
 	a.addLog(ruleID, level, message)
-	a.emitState()
+	a.scheduleLogEmit()
 	a.scheduleLogSave()
 }
 
@@ -945,7 +980,35 @@ func (a *App) persistPendingLogs() {
 	}
 }
 
+// scheduleLogEmit coalesces UI updates so that a burst of connections does not
+// send the whole state to the WebView once per log entry.
+func (a *App) scheduleLogEmit() {
+	a.logEmitMu.Lock()
+	defer a.logEmitMu.Unlock()
+	if a.logEmitTimer != nil {
+		return
+	}
+	a.logEmitTimer = time.AfterFunc(logEmitInterval, func() {
+		a.logEmitMu.Lock()
+		a.logEmitTimer = nil
+		a.logEmitMu.Unlock()
+		a.emitState()
+	})
+}
+
+func (a *App) cancelPendingLogEmit() {
+	a.logEmitMu.Lock()
+	defer a.logEmitMu.Unlock()
+	if a.logEmitTimer != nil {
+		a.logEmitTimer.Stop()
+		a.logEmitTimer = nil
+	}
+}
+
 func (a *App) emitState() {
+	// Keep snapshots in order so an older state never overwrites a newer one.
+	a.emitMu.Lock()
+	defer a.emitMu.Unlock()
 	a.updateTray()
 	if a.ctx == nil {
 		return
@@ -962,7 +1025,10 @@ func (a *App) sortedRulesLocked() []Rule {
 		if rules[i].Group != rules[j].Group {
 			return rules[i].Group < rules[j].Group
 		}
-		return rules[i].Name < rules[j].Name
+		if rules[i].Name != rules[j].Name {
+			return rules[i].Name < rules[j].Name
+		}
+		return rules[i].ID < rules[j].ID
 	})
 	return rules
 }
