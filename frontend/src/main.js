@@ -39,7 +39,7 @@ let messageIsError = false;
 let autoLaunchState = { enabled: false, available: false, message: 'Checking launch at login...' };
 const scaleOptions = [70, 80, 90, 100, 110];
 let uiScale = loadUiScale();
-document.documentElement.style.zoom = `${uiScale}%`;
+setPageZoom(uiScale);
 
 document.querySelector('#app').innerHTML = `
   <main class="shell">
@@ -587,10 +587,15 @@ function loadUiScale() {
   return 90;
 }
 
+function setPageZoom(scale) {
+  document.documentElement.style.zoom = `${scale}%`;
+  document.documentElement.style.setProperty('--ui-scale', String(scale / 100));
+}
+
 function applyUiScale(scale) {
   if (!scaleOptions.includes(scale)) return;
   uiScale = scale;
-  document.documentElement.style.zoom = `${scale}%`;
+  setPageZoom(scale);
   if (els?.uiScale) els.uiScale.value = String(scale);
   try {
     localStorage.setItem('tcpforwarder.uiScale', String(scale));
