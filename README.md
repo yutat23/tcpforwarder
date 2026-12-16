@@ -10,7 +10,7 @@ started, stopped, saved, imported, and exported from a Wails UI.
 - Add, edit, delete, search, and group forwarding rules.
 - Start or stop each rule from the UI.
 - Persist rules and recent activity to `~/Library/Application Support/tcpforwarder/config.json`.
-- Import and export rules as JSON.
+- Import and export rules as JSON. Importing replaces all current rules after confirmation.
 - Launch the packaged app automatically at macOS login and start enabled rules in the background.
 - Control the running app from the macOS menu bar, including showing the window, starting or stopping all rules, and quitting.
 - Build a self-signed macOS `.app` bundle.

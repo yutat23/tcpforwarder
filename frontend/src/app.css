@@ -154,6 +154,14 @@ button:disabled {
   background: var(--surface);
 }
 
+button:focus-visible,
+.auto-launch input:focus-visible,
+.scale-control select:focus-visible,
+.switch input:focus-visible + span {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
 .danger {
   color: var(--danger);
 }

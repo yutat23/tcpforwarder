@@ -514,6 +514,51 @@ func TestConcurrentLogsLeaveValidLatestConfig(t *testing.T) {
 	}
 }
 
+func TestReplaceRulesStopsOldListenersAndPersists(t *testing.T) {
+	app, listenAddr := startTestRule(t, 65000)
+	if err := app.replaceRules([]Rule{{ID: "new", Name: "new", ListenHost: "127.0.0.1", ListenPort: 8080, TargetHost: "localhost", TargetPort: 80}}); err != nil {
+		t.Fatal(err)
+	}
+	state := app.GetState()
+	if len(state.Rules) != 1 || state.Rules[0].ID != "new" || state.Rules[0].Status != "stopped" {
+		t.Fatalf("rules after replace = %+v", state.Rules)
+	}
+	released, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		t.Fatalf("replaced rule leaked its listener: %v", err)
+	}
+	_ = released.Close()
+
+	reloaded := NewApp()
+	reloaded.configPath = app.configPath
+	if err := reloaded.load(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.rules["new"]; !ok || len(reloaded.rules) != 1 {
+		t.Fatalf("persisted rules = %+v", reloaded.rules)
+	}
+}
+
+func TestRevealConfigOpensConfigDirectory(t *testing.T) {
+	app := NewApp()
+	dir := filepath.Join(t.TempDir(), "Application Support", "tcpforwarder")
+	app.configPath = filepath.Join(dir, "config.json")
+	var opened string
+	app.openPath = func(path string) error {
+		opened = path
+		return nil
+	}
+	if err := app.RevealConfig(); err != nil {
+		t.Fatal(err)
+	}
+	if opened != dir {
+		t.Fatalf("opened %q, want %q", opened, dir)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("config directory was not created: %v", err)
+	}
+}
+
 func startTestRule(t *testing.T, targetPort int) (*App, string) {
 	t.Helper()
 	probe, err := net.Listen("tcp", "127.0.0.1:0")

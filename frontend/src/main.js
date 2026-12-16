@@ -2,6 +2,7 @@ import './style.css';
 import './app.css';
 
 import {
+  Confirm,
   DeleteRule,
   ExportConfig,
   GetAutoLaunchState,
@@ -32,6 +33,7 @@ let selectedId = '';
 let query = '';
 let form = emptyRule();
 let message = '';
+let messageIsError = false;
 let autoLaunchState = { enabled: false, available: false, message: 'Checking launch at login...' };
 const scaleOptions = [70, 80, 90, 100, 110];
 let uiScale = loadUiScale();
@@ -60,7 +62,7 @@ document.querySelector('#app').innerHTML = `
         </label>
         <button class="secondary" id="importBtn" title="Import rules">Import</button>
         <button class="secondary" id="exportBtn" title="Export rules">Export</button>
-        <button class="icon-button" id="configBtn" title="Open config folder">...</button>
+        <button class="icon-button" id="configBtn" title="Open config folder" aria-label="Open config folder">...</button>
       </div>
     </header>
 
@@ -72,7 +74,7 @@ document.querySelector('#app').innerHTML = `
           <h2>Rules</h2>
           <button class="primary" id="newBtn">New Rule</button>
         </div>
-        <input class="search" id="search" placeholder="Search name, group, host, port" />
+        <input class="search" id="search" aria-label="Search rules" placeholder="Search name, group, host, port" />
         <div class="rule-list" id="ruleList"></div>
       </aside>
 
@@ -83,8 +85,8 @@ document.querySelector('#app').innerHTML = `
             <h2 id="editorTitle">New Rule</h2>
           </div>
           <div class="editor-actions">
-            <label class="switch">
-              <input id="enabled" type="checkbox" />
+            <label class="switch" title="Enable this rule">
+              <input id="enabled" type="checkbox" aria-label="Enable this rule" />
               <span></span>
             </label>
             <button class="danger" id="deleteBtn">Delete</button>
@@ -121,7 +123,7 @@ document.querySelector('#app').innerHTML = `
             <textarea id="notes" rows="2" placeholder="Optional context for this route"></textarea>
           </label>
           <div class="wide form-actions">
-            <p id="message" class="message"></p>
+            <p id="message" class="message" role="status"></p>
             <button class="primary" type="submit">Save Rule</button>
           </div>
         </form>
@@ -169,6 +171,36 @@ Object.entries(fields).forEach(([id, input]) => {
   });
 });
 
+function setMessage(text, isError = false) {
+  message = text;
+  messageIsError = isError;
+}
+
+function showError(error) {
+  setMessage(String(error), true);
+}
+
+// Replacing unchanged markup would drop keyboard focus and any click that is
+// in progress, and state updates arrive for every forwarded connection.
+const renderedMarkup = new WeakMap();
+
+function setMarkup(element, markup) {
+  if (renderedMarkup.get(element) === markup) return;
+  renderedMarkup.set(element, markup);
+  element.innerHTML = markup;
+}
+
+function hasUnsavedChanges() {
+  const saved = form.id ? state.rules.find((rule) => rule.id === form.id) : emptyRule();
+  if (!saved) return false;
+  return Object.keys(fields).some((id) => String(form[id] ?? '') !== String(saved[id] ?? ''));
+}
+
+async function confirmDiscard() {
+  if (!hasUnsavedChanges()) return true;
+  return Confirm('Discard unsaved changes?', `Your edits to "${form.name || 'New Rule'}" have not been saved.`, 'Discard');
+}
+
 function applyState(next) {
   state = {
     rules: next?.rules || [],
@@ -208,12 +240,12 @@ function renderSummary() {
   const running = state.rules.filter((rule) => rule.status === 'running').length;
   const stopped = state.rules.filter((rule) => rule.status === 'stopped').length;
   const errors = state.rules.filter((rule) => rule.status === 'error').length;
-  els.summary.innerHTML = `
+  setMarkup(els.summary, `
     <div><strong>${state.rules.length}</strong><span>Total rules</span></div>
     <div><strong>${running}</strong><span>Running</span></div>
     <div><strong>${stopped}</strong><span>Stopped</span></div>
     <div><strong>${errors}</strong><span>Needs attention</span></div>
-  `;
+  `);
 }
 
 function renderRuleList() {
@@ -223,12 +255,12 @@ function renderRuleList() {
     return haystack.includes(needle);
   });
 
-  els.ruleList.innerHTML = rules.length ? rules.map((rule) => {
+  setMarkup(els.ruleList, rules.length ? rules.map((rule) => {
     const active = rule.id === selectedId ? 'active' : '';
     const status = rule.status || 'stopped';
     return `
-      <button class="rule-row ${active}" data-id="${escapeAttr(rule.id)}">
-        <span class="status-dot ${status}"></span>
+      <button class="rule-row ${active}" data-id="${escapeAttr(rule.id)}" aria-current="${rule.id === selectedId}">
+        <span class="status-dot ${status}" role="img" aria-label="${status}" title="${escapeAttr(rule.error || status)}"></span>
         <span class="rule-main">
           <strong>${escapeHtml(rule.name)}</strong>
           <small>${escapeHtml(rule.group || 'Default')}</small>
@@ -236,19 +268,7 @@ function renderRuleList() {
         <span class="route">${escapeHtml(rule.listenHost)}:${rule.listenPort}<br>${escapeHtml(rule.targetHost)}:${rule.targetPort}</span>
       </button>
     `;
-  }).join('') : '<div class="empty">No matching rules</div>';
-
-  els.ruleList.querySelectorAll('.rule-row').forEach((row) => {
-    row.addEventListener('click', () => {
-      const rule = state.rules.find((item) => item.id === row.dataset.id);
-      if (rule) {
-        selectedId = rule.id;
-        form = { ...rule };
-        message = '';
-        render();
-      }
-    });
-  });
+  }).join('') : `<div class="empty">${state.rules.length ? 'No matching rules' : 'No rules yet'}</div>`);
 }
 
 function renderForm() {
@@ -262,13 +282,15 @@ function renderForm() {
   fields.notes.value = form.notes || '';
   els.enabled.checked = Boolean(form.enabled);
   els.deleteBtn.disabled = !form.id;
-  els.message.textContent = message || (form.error ? form.error : '');
-  els.message.className = `message ${form.error ? 'error' : ''}`;
+  // A rule that is failing matters more than an earlier "Saved".
+  const showRuleError = Boolean(form.error) && !messageIsError;
+  els.message.textContent = showRuleError ? form.error : message;
+  els.message.className = `message ${showRuleError || messageIsError ? 'error' : ''}`;
 }
 
 function renderLogs() {
   const logs = [...state.logs].reverse();
-  els.logs.innerHTML = logs.length ? logs.map((log) => {
+  setMarkup(els.logs, logs.length ? logs.map((log) => {
     const rule = state.rules.find((item) => item.id === log.ruleId);
     return `
       <div class="log-line ${escapeAttr(log.level)}">
@@ -277,7 +299,7 @@ function renderLogs() {
         <p>${escapeHtml(rule?.name || 'system')}: ${escapeHtml(log.message)}</p>
       </div>
     `;
-  }).join('') : '<div class="empty">No activity yet</div>';
+  }).join('') : '<div class="empty">No activity yet</div>');
 }
 
 function readForm() {
@@ -297,13 +319,36 @@ function readForm() {
 function selectNew() {
   selectedId = '';
   form = emptyRule();
-  message = '';
+  setMessage('');
 }
 
-els.newBtn.addEventListener('click', () => {
-  selectNew();
-  render();
-  fields.name.focus();
+els.newBtn.addEventListener('click', async () => {
+  try {
+    if (!await confirmDiscard()) return;
+    selectNew();
+    render();
+    fields.name.focus();
+  } catch (error) {
+    showError(error);
+    renderForm();
+  }
+});
+
+els.ruleList.addEventListener('click', async (event) => {
+  const id = event.target.closest('.rule-row')?.dataset.id;
+  if (!id || id === selectedId) return;
+  try {
+    if (!await confirmDiscard()) return;
+    const rule = state.rules.find((item) => item.id === id);
+    if (!rule) return;
+    selectedId = rule.id;
+    form = { ...rule };
+    setMessage('');
+    render();
+  } catch (error) {
+    showError(error);
+    renderForm();
+  }
 });
 
 els.search.addEventListener('input', (event) => {
@@ -334,9 +379,9 @@ els.autoLaunch.addEventListener('change', async () => {
   els.autoLaunch.disabled = true;
   try {
     autoLaunchState = await SetAutoLaunchEnabled(requested);
-    message = requested ? 'Launch at login enabled' : 'Launch at login disabled';
+    setMessage(requested ? 'Launch at login enabled' : 'Launch at login disabled');
   } catch (error) {
-    message = String(error);
+    showError(error);
     try {
       autoLaunchState = await GetAutoLaunchState();
     } catch {
@@ -352,6 +397,7 @@ els.enabled.addEventListener('change', async () => {
     renderForm();
     return;
   }
+  setMessage('');
   try {
     applyState(await SetRuleEnabled(form.id, form.enabled));
     const fresh = state.rules.find((rule) => rule.id === form.id);
@@ -366,7 +412,7 @@ els.enabled.addEventListener('change', async () => {
       render();
     }
   } catch (error) {
-    message = String(error);
+    showError(error);
     render();
   }
 });
@@ -375,46 +421,54 @@ els.ruleForm.addEventListener('submit', async (event) => {
   event.preventDefault();
   try {
     const saved = readForm();
+    const knownIds = new Set(state.rules.map((rule) => rule.id));
     const next = await SaveRule(saved);
     applyState(next);
-    const match = state.rules.find((rule) => rule.id === saved.id)
-      || state.rules.find((rule) => rule.name === saved.name && rule.listenPort === saved.listenPort);
+    const match = saved.id
+      ? state.rules.find((rule) => rule.id === saved.id)
+      : state.rules.find((rule) => !knownIds.has(rule.id));
     if (match) {
       selectedId = match.id;
       form = { ...match };
     }
-    message = next.operationError
-      ? `Saved, but failed to start: ${next.operationError}`
-      : 'Saved';
+    if (next.operationError) {
+      setMessage(`Saved, but failed to start: ${next.operationError}`, true);
+    } else {
+      setMessage('Saved');
+    }
     render();
   } catch (error) {
-    message = String(error);
+    showError(error);
     renderForm();
   }
 });
 
 els.deleteBtn.addEventListener('click', async () => {
-  if (!form.id || !confirm(`Delete "${form.name}"?`)) return;
+  const { id } = form;
+  if (!id) return;
+  const name = state.rules.find((rule) => rule.id === id)?.name || form.name;
   try {
-    applyState(await DeleteRule(form.id));
+    if (!await Confirm(`Delete "${name}"?`, 'The rule is removed and its active connections are closed.', 'Delete')) return;
+    applyState(await DeleteRule(id));
     selectNew();
     render();
   } catch (error) {
-    message = String(error);
+    showError(error);
     renderForm();
   }
 });
 
 els.importBtn.addEventListener('click', async () => {
   try {
+    if (!await confirmDiscard()) return;
     applyState(await ImportConfig());
     selectNew();
-    message = 'Imported';
+    setMessage('Imported');
     render();
   } catch (error) {
     const errorText = String(error);
     if (errorText.toLowerCase().includes('import cancelled')) return;
-    if (errorText) message = errorText;
+    if (errorText) showError(errorText);
     renderForm();
   }
 });
@@ -422,10 +476,10 @@ els.importBtn.addEventListener('click', async () => {
 els.exportBtn.addEventListener('click', async () => {
   try {
     const path = await ExportConfig();
-    if (path) message = `Exported to ${path}`;
+    if (path) setMessage(`Exported to ${path}`);
     renderForm();
   } catch (error) {
-    message = String(error);
+    showError(error);
     renderForm();
   }
 });
@@ -434,7 +488,7 @@ els.configBtn.addEventListener('click', async () => {
   try {
     await RevealConfig();
   } catch (error) {
-    message = String(error);
+    showError(error);
     renderForm();
   }
 });
@@ -464,7 +518,7 @@ GetState().then((next) => {
     render();
   }
 }).catch((error) => {
-  message = `Failed to load application state: ${String(error)}`;
+  showError(`Failed to load application state: ${String(error)}`);
   render();
 });
 

@@ -11,8 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
 	"sort"
@@ -87,6 +87,7 @@ type App struct {
 	configWriteBlockReason error
 	listen                 func(network, address string) (net.Listener, error)
 	dial                   func(ctx context.Context, network, address string) (net.Conn, error)
+	openPath               func(path string) error
 	platform               string
 	executablePath         func() (string, error)
 	userHomeDir            func() (string, error)
@@ -104,6 +105,7 @@ func NewApp() *App {
 		logs:           []Log{},
 		listen:         net.Listen,
 		dial:           (&net.Dialer{}).DialContext,
+		openPath:       openInFinder,
 		platform:       goruntime.GOOS,
 		executablePath: os.Executable,
 		userHomeDir:    os.UserHomeDir,
@@ -348,6 +350,34 @@ func (a *App) ImportConfig() (AppState, error) {
 	}
 
 	a.mu.Lock()
+	existing := len(a.rules)
+	a.mu.Unlock()
+	if existing > 0 {
+		confirmed, err := a.Confirm(
+			"Replace all rules?",
+			fmt.Sprintf("Importing replaces all current rules (%d) with the rules in the selected file (%d). Active connections will be closed.", existing, len(payload.Rules)),
+			"Replace",
+		)
+		if err != nil {
+			return a.GetState(), err
+		}
+		if !confirmed {
+			return a.GetState(), errors.New("import cancelled")
+		}
+	}
+
+	if err := a.replaceRules(payload.Rules); err != nil {
+		return a.GetState(), err
+	}
+	a.appendLog("", "info", "Imported rules from "+path)
+	a.emitState()
+	return a.GetState(), nil
+}
+
+// replaceRules stops every listener and swaps in rules that have already been
+// validated by prepareImportedRules.
+func (a *App) replaceRules(rules []Rule) error {
+	a.mu.Lock()
 	ids := make([]string, 0, len(a.listeners))
 	for id := range a.listeners {
 		ids = append(ids, id)
@@ -359,26 +389,51 @@ func (a *App) ImportConfig() (AppState, error) {
 
 	a.mu.Lock()
 	a.rules = map[string]Rule{}
-	for _, rule := range payload.Rules {
+	for _, rule := range rules {
 		rule.Status = "stopped"
 		rule.Error = ""
 		a.rules[rule.ID] = rule
 	}
 	a.mu.Unlock()
 	a.startEnabledRules()
-	if err := a.save(); err != nil {
-		return a.GetState(), err
+	return a.save()
+}
+
+// Confirm shows a native confirmation dialog. The macOS WebView does not
+// implement window.confirm(), which always returns false there.
+func (a *App) Confirm(title, message, action string) (bool, error) {
+	selected, err := runtime.MessageDialog(a.ctx, runtime.MessageDialogOptions{
+		Type:          runtime.QuestionDialog,
+		Title:         title,
+		Message:       message,
+		Buttons:       []string{action, "Cancel"},
+		DefaultButton: action,
+		CancelButton:  "Cancel",
+	})
+	if err != nil {
+		return false, err
 	}
-	a.appendLog("", "info", "Imported rules from "+path)
-	a.emitState()
-	return a.GetState(), nil
+	// Windows ignores custom buttons and always answers Yes or No.
+	return selected == action || selected == "Yes", nil
 }
 
 func (a *App) RevealConfig() error {
-	if err := os.MkdirAll(filepath.Dir(a.configPath), 0700); err != nil {
+	dir := filepath.Dir(a.configPath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	runtime.BrowserOpenURL(a.ctx, (&url.URL{Scheme: "file", Path: filepath.Dir(a.configPath)}).String())
+	return a.openPath(dir)
+}
+
+// openInFinder is used instead of runtime.BrowserOpenURL, which silently
+// rejects file:// URLs.
+func openInFinder(path string) error {
+	if goruntime.GOOS != "darwin" {
+		return errors.New("opening the config folder is available only on macOS: " + path)
+	}
+	if output, err := exec.Command("/usr/bin/open", path).CombinedOutput(); err != nil {
+		return fmt.Errorf("failed to open %s: %w: %s", path, err, bytes.TrimSpace(output))
+	}
 	return nil
 }
 
