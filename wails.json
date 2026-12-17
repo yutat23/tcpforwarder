@@ -12,7 +12,7 @@
   },
   "info": {
     "productName": "tcpforwarder",
-    "productVersion": "0.1.0",
+    "productVersion": "0.2.0",
     "comments": "A compact TCP port forwarding utility for macOS"
   }
 }

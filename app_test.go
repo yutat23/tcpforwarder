@@ -437,8 +437,8 @@ func TestSetRulesEnabledChangesOnlyGivenRules(t *testing.T) {
 }
 
 func TestApplicationVersion(t *testing.T) {
-	if got := applicationVersion(); got != "0.1.0" {
-		t.Fatalf("applicationVersion() = %q, want %q", got, "0.1.0")
+	if got := applicationVersion(); got != "0.2.0" {
+		t.Fatalf("applicationVersion() = %q, want %q", got, "0.2.0")
 	}
 }
 
